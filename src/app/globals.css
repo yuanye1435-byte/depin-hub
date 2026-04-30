@@ -19,8 +19,32 @@
 	}
 }
 
+/* 彻底锁死所有元素的交互，只放行输入框 */
+* {
+	-webkit-touch-callout: none !important;
+	-webkit-user-select: none !important;
+	-khtml-user-select: none !important;
+	-moz-user-select: none !important;
+	-ms-user-select: none !important;
+	user-select: none !important;
+	-webkit-tap-highlight-color: transparent !important;
+	-webkit-user-drag: none !important;
+	-khtml-user-drag: none !important;
+	-moz-user-drag: none !important;
+	-o-user-drag: none !important;
+	user-drag: none !important;
+}
+
+/* 必须放行输入框，否则连打字光标都没了 */
+input, textarea {
+	-webkit-user-select: auto !important;
+	user-select: auto !important;
+}
+
 body {
 	background: var(--background);
 	color: var(--foreground);
 	font-family: Arial, Helvetica, sans-serif;
+	overflow-x: hidden;
+	touch-action: manipulation;
 }

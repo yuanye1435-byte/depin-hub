@@ -2,26 +2,13 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "depin-hub",
   "pages_build_output_dir": "out",
+  "compatibility_date": "2024-04-01",
+  "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "depin-db",
       "database_id": "fb909e15-b91a-41d1-8199-98e70b1d8428"
     }
-  ],
-  "compatibility_date": "2024-04-01",
-  "env": {
-    "production": {
-      "d1_databases": [
-        {
-          "binding": "DB",
-          "database_name": "depin-db",
-          "database_id": "fb909e15-b91a-41d1-8199-98e70b1d8428"
-        }
-      ],
-      "variables": {
-        "DEBUG_BYPASS": "true"
-      }
-    }
-  }
+  ]
 }

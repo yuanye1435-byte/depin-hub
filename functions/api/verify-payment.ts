@@ -1,5 +1,95 @@
 import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
 
+const FETCH_TIMEOUT = 15000;
+
+function fetchWithTimeout(url: string, options: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
+  
+  return fetch(url, {
+    ...options,
+    signal: controller.signal
+  }).finally(() => clearTimeout(timeoutId));
+}
+
+async function processPaymentVerification(
+  env: any,
+  hash: string,
+  user_id: string,
+  device_id: number
+): Promise<void> {
+  const TON_API_KEY = env.TON_API_KEY || '';
+  const TON_API_URL = 'https://testnet.toncenter.com/api/v2/getTransactionByHash';
+  let txData: any = null;
+  let attempts = 0;
+  const maxAttempts = 5;
+  const retryDelay = 3000;
+
+  while (attempts < maxAttempts) {
+    try {
+      const response = await fetchWithTimeout(
+        `${TON_API_URL}?hash=${encodeURIComponent(hash)}&apikey=${TON_API_KEY}`,
+        { method: 'GET' }
+      );
+      txData = await response.json();
+      
+      if (txData && txData.ok === true) {
+        break;
+      }
+    } catch (e) {
+      console.log(`链上查询第 ${attempts + 1} 次失败:`, e);
+    }
+    
+    attempts++;
+    if (attempts < maxAttempts) {
+      await new Promise(resolve => setTimeout(resolve, retryDelay));
+    }
+  }
+
+  if (!txData || txData.ok !== true) {
+    console.log('链上查询失败，稍后重试');
+    return;
+  }
+
+  const transaction = txData.result;
+  if (!transaction || transaction.status !== 'finalized') {
+    console.log('交易未确认');
+    return;
+  }
+
+  const toAddress = transaction.in_msg?.destination;
+  const expectedAddress = env.TESTNET_WALLET_ADDRESS || '0QB-xdrab9UjchXqnlWSGec_ZxiX_jwI50qCOAyucNtJEtdq';
+  
+  if (!toAddress || toAddress !== expectedAddress) {
+    console.log('接收地址不匹配');
+    return;
+  }
+
+  const amount = transaction.in_msg?.value;
+  const expectedAmount = '10000000';
+  if (!amount || amount !== expectedAmount) {
+    console.log('金额不正确');
+    return;
+  }
+
+  await env.DB.exec(`BEGIN`);
+  try {
+    await env.DB.prepare(
+      'INSERT INTO payments (tx_hash, user_id, device_id, amount, created_at) VALUES (?, ?, ?, ?, datetime(?))'
+    ).bind(hash, user_id, device_id, amount, 'now').run();
+
+    await env.DB.prepare(
+      'UPDATE devices SET tier = ?, hashrate = ? WHERE id = ?'
+    ).bind('Pro', 5.0, device_id).run();
+
+    await env.DB.exec(`COMMIT`);
+    console.log('支付验证成功，设备已升级');
+  } catch (dbError) {
+    await env.DB.exec(`ROLLBACK`);
+    console.error('数据库操作失败:', dbError);
+  }
+}
+
 export async function onRequestPost(context: any) {
   const { request, env } = context;
   
@@ -61,68 +151,16 @@ export async function onRequestPost(context: any) {
       }
     }
 
-    const TON_API_KEY = env.TON_API_KEY || '';
-    let txData;
-    try {
-      const response = await fetch(
-        `https://toncenter.com/api/v2/getTransactionByHash?hash=${encodeURIComponent(hash)}&apikey=${TON_API_KEY}`,
-        { method: 'GET' }
-      );
-      txData = await response.json();
-    } catch (e) {
-      return new Response(JSON.stringify({ success: false, error: '链上查询失败' }), { status: 500 });
-    }
-
-    if (!txData || txData.ok !== true) {
-      return new Response(JSON.stringify({ success: false, error: '交易不存在' }), { status: 404 });
-    }
-
-    const transaction = txData.result;
-    if (!transaction || transaction.status !== 'finalized') {
-      return new Response(JSON.stringify({ success: false, error: '交易未确认' }), { status: 400 });
-    }
-
-    const toAddress = transaction.in_msg?.destination;
-    const expectedAddress = env.MAINNET_WALLET_ADDRESS || 'UQDf6eK-x-Wi5MC4j6M_5xZBPkqkRvaP_5F6NqDqT5K4d9hM';
-    
-    if (!toAddress || toAddress !== expectedAddress) {
-      return new Response(JSON.stringify({ success: false, error: '接收地址不匹配' }), { status: 403 });
-    }
-
-    const amount = transaction.in_msg?.value;
-    const expectedAmount = '10000000';
-    if (!amount || amount !== expectedAmount) {
-      return new Response(JSON.stringify({ success: false, error: '金额不正确' }), { status: 400 });
-    }
-
-    const comment = transaction.in_msg?.message || '';
-    const expectedComment = `upgrade:${user_id}:${device_id}`;
-    
-    if (comment !== expectedComment) {
-      return new Response(JSON.stringify({ success: false, error: '备注不匹配' }), { status: 400 });
-    }
-
-    await env.DB.exec(`BEGIN`);
-    
-    try {
-      await env.DB.prepare(
-        'INSERT INTO payments (tx_hash, user_id, device_id, amount, created_at) VALUES (?, ?, ?, ?, datetime(?))'
-      ).bind(hash, user_id, device_id, amount, 'now').run();
-
-      await env.DB.prepare(
-        'UPDATE devices SET tier = ?, hashrate = ? WHERE id = ?'
-      ).bind('Pro', 5.0, device_id).run();
-
-      await env.DB.exec(`COMMIT`);
-    } catch (dbError) {
-      await env.DB.exec(`ROLLBACK`);
-      throw dbError;
+    if (context.waitUntil) {
+      context.waitUntil(processPaymentVerification(env, hash, user_id, device_id));
+    } else {
+      processPaymentVerification(env, hash, user_id, device_id).catch(console.error);
     }
 
     return new Response(JSON.stringify({ 
       success: true, 
-      message: '支付验证成功，设备已升级' 
-    }), { status: 200 });
+      message: '正在后台核实，请稍后刷新' 
+    }), { status: 202 });
 
   } catch (error: any) {
     console.error('支付验证失败:', error);

@@ -10,9 +10,9 @@ export interface VerifiedUser {
   user: TelegramUser;
 }
 
-const DEBUG_USER_ID = '12345';
+const DEBUG_USER_ID = '8790610473';
 const DEBUG_USER: TelegramUser = {
-  id: 12345,
+  id: 8790610473,
   first_name: 'YuanYe',
   last_name: 'Owner',
   username: 'YuanYe_Owner'
