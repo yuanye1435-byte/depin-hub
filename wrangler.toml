@@ -4,9 +4,14 @@ compatibility_date = "2024-04-01"
 compatibility_flags = ["nodejs_compat"]
 
 [[d1_databases]]
-binding = "DB"
-database_name = "depin-db"
 database_id = "fb909e15-b91a-41d1-8199-98e70b1d8428"
+binding = "DB"
+database_name = "DB"
 
-[triggers]
-crons = ["* * * * *"]
+[env.production]
+compatibility_flags = ["nodejs_compat"]
+
+[[env.production.d1_databases]]
+database_id = "fb909e15-b91a-41d1-8199-98e70b1d8428"
+binding = "DB"
+database_name = "DB"
