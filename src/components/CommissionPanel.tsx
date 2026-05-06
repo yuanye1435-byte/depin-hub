@@ -5,6 +5,15 @@ interface CommissionStats {
 	balance: number;
 	pro_referrals: number;
 	total_commissions: number;
+	total_referral: number;
+	membership: {
+		displayName: string;
+		capabilities: {
+			referralDepth: number;
+		};
+	};
+	eligible_referral_levels: number;
+	second_level_referral_enabled: boolean;
 }
 
 export default function CommissionPanel() {
@@ -15,16 +24,23 @@ export default function CommissionPanel() {
 		setLoading(true);
 		try {
 			const tg = (window as any).Telegram?.WebApp;
-			const initData = tg?.initData ?? '';
-			const headers = initData ? { 'X-Telegram-Init-Data': initData } : {};
+			const initData = tg?.initData || tg?.initDataUnsafe?.query_id || '';
+			const headers: Record<string, string> = {
+				'Content-Type': 'application/json',
+				'X-Telegram-Init-Data': initData,
+			};
 
-			const res = await fetch(`/api/stats?t=${Date.now()}`, { headers, cache: 'no-store' });
+			const res = await fetch(`/api/user-stats?t=${Date.now()}`, { headers, cache: 'no-store' });
 			if (res.ok) {
 				const data = await res.json();
 				setStats({
-					balance: data.balance || 0,
+					balance: data.commission_balance || 0,
 					pro_referrals: data.pro_referrals || 0,
-					total_commissions: data.total_commissions || 0
+					total_commissions: data.total_commissions || 0,
+					total_referral: data.total_commission_amount || 0,
+					membership: data.membership,
+					eligible_referral_levels: data.eligible_referral_levels || 1,
+					second_level_referral_enabled: !!data.second_level_referral_enabled,
 				});
 			}
 		} catch (e) {
@@ -63,7 +79,7 @@ export default function CommissionPanel() {
 
 			<div style={{ background: '#0a0a0a', borderRadius: '10px', padding: '16px', marginBottom: '12px', textAlign: 'center', border: '1px solid #0cf' }}>
 				<p style={{ color: '#666', margin: '0 0 4px 0', fontSize: '0.65rem' }}>累计分红收益</p>
-				<p style={{ color: '#0cf', margin: 0, fontSize: '1.8rem', fontWeight: 'bold', textShadow: '0 0 20px rgba(0,204,255,0.5)' }}>{stats.total_commissions.toFixed(3)}</p>
+				<p style={{ color: '#0cf', margin: 0, fontSize: '1.8rem', fontWeight: 'bold', textShadow: '0 0 20px rgba(0,204,255,0.5)' }}>{stats.total_referral.toFixed(4)}</p>
 				<p style={{ color: '#888', margin: '4px 0 0 0', fontSize: '0.65rem' }}>TON</p>
 			</div>
 
@@ -80,9 +96,11 @@ export default function CommissionPanel() {
 
 			<div style={{ marginTop: '12px', padding: '10px', background: 'rgba(0,204,255,0.05)', borderRadius: '8px', border: '1px solid rgba(0,204,255,0.2)' }}>
 				<p style={{ color: '#888', margin: 0, fontSize: '0.6rem', lineHeight: '1.6' }}>
-					📊 分佣规则：<br/>
+					📊 当前等级：{stats.membership?.displayName || 'Free'} · 可用邀请层级 {stats.eligible_referral_levels} 级<br/>
 					一级分佣：徒弟开通 PRO → 你获得 0.002 TON<br/>
-					二级分佣：徒弟的徒弟开通 PRO → 你获得 0.0005 TON
+					{stats.second_level_referral_enabled
+						? '二级分佣：徒弟的徒弟开通 PRO → 你获得 0.0005 TON'
+						: '二级分佣：升级 PRO 后解锁'}
 				</p>
 			</div>
 		</div>

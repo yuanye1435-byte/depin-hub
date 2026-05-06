@@ -1,9 +1,24 @@
 'use client';
 import { useState } from 'react';
-import { beginCell, Address } from '@ton/core';
+import { beginCell } from '@ton/core';
+import {
+	buildMembershipUpgradeComment,
+	DEFAULT_TON_RECEIVER_WALLET,
+	UPGRADE_PAYMENT_AMOUNT_NANO,
+} from '../../shared/ton-payments';
 
 interface UpgradeProProps {
 	tgId: string;
+	membership: {
+		upgradePriceTon: number;
+		benefits: string[];
+		capabilities: {
+			dailyTaskLimit: number;
+			rewardMultiplier: number;
+			claimCadenceHours: number;
+			referralDepth: number;
+		};
+	};
 	tonConnectUI: any;
 	onUpgradeSuccess: () => void;
 }
@@ -16,10 +31,17 @@ function buildCommentCell(text: string): string {
 	return body.toBoc().toString('base64');
 }
 
-export default function UpgradePro({ tgId, tonConnectUI, onUpgradeSuccess }: UpgradeProProps) {
+export default function UpgradePro({ tgId, membership, tonConnectUI, onUpgradeSuccess }: UpgradeProProps) {
 	const [isUpgrading, setIsUpgrading] = useState(false);
 	const [status, setStatus] = useState<'idle' | 'pending' | 'verifying' | 'success' | 'error'>('idle');
 	const [statusMessage, setStatusMessage] = useState('');
+	const priceText = membership.upgradePriceTon.toFixed(2);
+
+	const getTelegramHeaders = (): Record<string, string> => {
+		const tg = (window as any).Telegram?.WebApp;
+		const initData = tg?.initData ?? '';
+		return initData ? { 'X-Telegram-Init-Data': initData } : {};
+	};
 
 	const handleUpgrade = async () => {
 		if (isUpgrading) return;
@@ -33,19 +55,16 @@ export default function UpgradePro({ tgId, tonConnectUI, onUpgradeSuccess }: Upg
 		setStatusMessage('正在发起支付...');
 
 		try {
-			const comment = `DEPIN_PRO_${tgId}`;
+			const comment = buildMembershipUpgradeComment(tgId);
 			const payloadBoc = buildCommentCell(comment);
-
-			// 🚀 把之前那行 const rawAddress = Address.parse(...).toRawString(); 彻底删掉！
 
 			const result = await tonConnectUI.sendTransaction({
 				validUntil: Math.floor(Date.now() / 1000) + 360,
 				network: "-239",
 				messages: [
 					{
-						// 🚀 直接把你刚刚新鲜复制的地址贴在双引号里！不要任何包装！
-						address: "UQBx91a8jX2MHNxVGrtVAI0NCCt9X3F42dihso8P4FcxnDCM",
-						amount: "10000000",
+						address: DEFAULT_TON_RECEIVER_WALLET,
+						amount: UPGRADE_PAYMENT_AMOUNT_NANO,
 						payload: payloadBoc
 					}
 				]
@@ -58,7 +77,7 @@ export default function UpgradePro({ tgId, tonConnectUI, onUpgradeSuccess }: Upg
 
 			const verifyRes = await fetch('/api/upgrade', {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', ...getTelegramHeaders() },
 				body: JSON.stringify({
 					tg_id: tgId,
 					transaction_boc: result.boc,
@@ -111,7 +130,17 @@ export default function UpgradePro({ tgId, tonConnectUI, onUpgradeSuccess }: Upg
 				<span style={{ fontSize: '1.5rem' }}>👑</span>
 				<div>
 					<h3 style={{ margin: 0, color: '#ffd700', fontSize: '1rem', fontWeight: 'bold' }}>Upgrade to PRO</h3>
-					<p style={{ margin: '2px 0 0 0', color: '#888', fontSize: '0.75rem' }}>0.01 TON - 算力提升 50%</p>
+					<p style={{ margin: '2px 0 0 0', color: '#888', fontSize: '0.75rem' }}>{priceText} TON - 更高任务额度与奖励倍率</p>
+				</div>
+			</div>
+
+			<div style={{ background: '#0a0a0a', borderRadius: '8px', padding: '10px 12px', marginBottom: '12px', border: '1px solid #222' }}>
+				<div style={{ color: '#ffd700', fontSize: '0.7rem', fontWeight: 'bold', marginBottom: '6px' }}>PRO 权益</div>
+				<div style={{ color: '#888', fontSize: '0.7rem', lineHeight: '1.6' }}>
+					任务上限 {membership.capabilities.dailyTaskLimit} / 天 · 奖励倍率 {membership.capabilities.rewardMultiplier}x · 提现节奏 {membership.capabilities.claimCadenceHours} 小时 · 邀请层级 {membership.capabilities.referralDepth} 级
+				</div>
+				<div style={{ color: '#666', fontSize: '0.65rem', marginTop: '6px', lineHeight: '1.5' }}>
+					{membership.benefits.join(' / ')}
 				</div>
 			</div>
 
@@ -141,7 +170,7 @@ export default function UpgradePro({ tgId, tonConnectUI, onUpgradeSuccess }: Upg
 					transition: 'all 0.3s ease'
 				}}
 			>
-				{isUpgrading ? '⏳ 处理中...' : status === 'success' ? '✅ 已升级' : '👑 支付 0.01 TON 升级 PRO'}
+				{isUpgrading ? '⏳ 处理中...' : status === 'success' ? '✅ 已升级' : `👑 支付 ${priceText} TON 升级 PRO`}
 			</button>
 
 			{status === 'error' && (

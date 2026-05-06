@@ -50,3 +50,7 @@ next-env.d.ts
 
 
 !.dev.vars.example
+
+# checkin
+checkin_*.png
+.env.checkin

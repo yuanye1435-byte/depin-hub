@@ -1,4 +1,3 @@
-import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
 import { Buffer } from 'node:buffer';
 if (typeof globalThis.Buffer === 'undefined') {
   (globalThis as any).Buffer = Buffer;
@@ -10,130 +9,155 @@ if (typeof globalThis.self === 'undefined') {
   (globalThis as any).self = globalThis;
 }
 
-import { getHttpEndpoint } from '@orbs-network/ton-access';
-import { TonClient, WalletContractV4, internal } from '@ton/ton';
-import { mnemonicToPrivateKey } from '@ton/crypto';
-import { toNano, SendMode } from '@ton/core';
-
-const FEE = 0.02;
-const MIN_WITHDRAW = 0.1;
+import { HttpError, jsonResponse, unknownErrorToResponse } from './utils/http';
+import { requireTelegramUser } from './utils/telegram';
+import { normalizeTonAddress } from './utils/ton';
+import { getTonWalletAndClient } from './utils/ton-client';
 
 export async function onRequestPost(context: any) {
   const { request, env } = context;
 
-  let user_id: string | undefined;
-  let totalDeduction: number = 0;
-  let hasDeducted: boolean = false;
-
   try {
-    const initData = getInitDataFromRequest(request);
-    const debugKey = getDebugKeyFromRequest(request);
+    const { user_id } = await requireTelegramUser(context);
 
-    if (!initData && !debugKey && !env.DEBUG_BYPASS) {
-      return new Response(JSON.stringify({ error: "Missing X-Telegram-Init-Data header" }), { status: 401 });
-    }
-
-    user_id = await verifyTelegramAuth(
-      initData || '',
-      env.BOT_TOKEN,
-      env.DEBUG_BYPASS === 'true',
-      debugKey || undefined
-    ).then(r => r.user_id);
-
-    const body = await request.json();
+    const body: any = await request.json();
     const { wallet_address, amount } = body;
 
-    const targetWallet = wallet_address?.trim();
-    if (!user_id || !targetWallet || !amount) {
-      return new Response(JSON.stringify({ error: "参数缺失" }), { status: 400 });
+    if (!wallet_address) {
+      throw new HttpError(400, '缺少钱包地址');
     }
 
-    const ownership = await env.DB.prepare(`
-      SELECT user_id FROM bound_wallets WHERE wallet_address = ?
-    `).bind(targetWallet).first();
-
-    if (!ownership) {
-      return new Response(JSON.stringify({ error: "该钱包未绑定到当前账号，请先绑定" }), { status: 400 });
+    if (!amount || amount <= 0) {
+      throw new HttpError(400, '提现金额必须大于 0');
     }
 
-    if (ownership.user_id !== user_id) {
-      return new Response(JSON.stringify({ error: "该钱包不属于当前账号，无法提现" }), { status: 400 });
+    const { Address } = await import('@ton/ton');
+    const { internal, comment } = await import('@ton/core');
+    const { toNano } = await import('@ton/ton');
+
+    let normalizedAddress: string;
+    try {
+      normalizedAddress = normalizeTonAddress(wallet_address);
+    } catch {
+      throw new HttpError(400, '钱包地址无效');
     }
 
-    const numAmount = parseFloat(amount);
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return new Response(JSON.stringify({ error: "提现金额格式无效" }), { status: 400 });
+    const requestedAmount = Number(amount);
+    const sendAmount = toNano((requestedAmount * 0.01).toFixed(9));
+
+    const bound = await env.DB.prepare(
+      'SELECT user_id FROM bound_wallets WHERE user_id = ? AND wallet_address = ?'
+    ).bind(user_id, normalizedAddress).first();
+    if (!bound) {
+      throw new HttpError(403, '未绑定该钱包地址');
     }
 
-    if (numAmount < MIN_WITHDRAW) {
-      return new Response(JSON.stringify({ error: `单笔提现不能低于 ${MIN_WITHDRAW} TON` }), { status: 400 });
+    const balanceDeduction = await env.DB.prepare(
+      'UPDATE users SET balance = balance - ? WHERE tg_id = ? AND balance >= ?'
+    ).bind(requestedAmount, user_id, requestedAmount).run();
+
+    if (Number(balanceDeduction?.meta?.changes || 0) === 0) {
+      throw new HttpError(400, '余额不足');
     }
 
-    totalDeduction = numAmount + FEE;
-    const nanoAmount = toNano(numAmount.toString());
-
-    const user = await env.DB.prepare("SELECT balance FROM users WHERE id = ?").bind(user_id).first();
-    if (!user || user.balance < totalDeduction) {
-      return new Response(JSON.stringify({ error: "余额不足 (包含0.02手续费)" }), { status: 400 });
+    let withdrawalId: number | null = null;
+    try {
+      const insert = await env.DB.prepare(
+        "INSERT INTO withdrawals (user_id, amount, actual_amount, wallet_address, status, fee, created_at) VALUES (?, ?, ?, ?, 'processing', ?, datetime('now')) RETURNING id"
+      ).bind(user_id, requestedAmount, Number(sendAmount) / 1e9, normalizedAddress, 0).first();
+      if (insert && typeof insert === 'object' && 'id' in insert) {
+        withdrawalId = Number((insert as any).id);
+      }
+    } catch {
+      const fallbackInsert = await env.DB.prepare(
+        "INSERT INTO withdrawals (user_id, amount, actual_amount, wallet_address, status, fee, created_at) VALUES (?, ?, ?, ?, 'processing', ?, datetime('now'))"
+      ).bind(user_id, requestedAmount, Number(sendAmount) / 1e9, normalizedAddress, 0).run();
+      withdrawalId = Number((fallbackInsert?.meta as any)?.last_row_id || 0) || null;
     }
 
-    await env.DB.prepare("UPDATE users SET balance = balance - ? WHERE id = ?").bind(totalDeduction, user_id).run();
-    hasDeducted = true;
+    try {
+      const { wallet, client, keyPair } = await getTonWalletAndClient(env);
+      if (!keyPair?.secretKey) {
+        throw new Error('Missing hot wallet keypair');
+      }
+      const contract = client.open(wallet);
 
-    const result = await env.DB.prepare(
-      `INSERT INTO withdrawals (user_id, amount, actual_amount, wallet_address, status, fee, created_at) VALUES (?, ?, ?, ?, 'processing', ?, datetime('now')) RETURNING id`
-    ).bind(user_id, numAmount, numAmount, targetWallet, FEE).first();
-    const withdrawalId = result.id;
+      let seqno = 0;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const seqnoPromise = contract.getSeqno();
+          seqno = await Promise.race([
+            seqnoPromise,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('获取 seqno 超时')), 20000))
+          ]);
+          break;
+        } catch (e) {
+          if (attempt === 2) throw e;
+          await new Promise(r => setTimeout(r, 1000));
+        }
+      }
+      const toAddress = Address.parse(normalizedAddress);
 
-    const mnemonicArray = env.HOT_WALLET_MNEMONIC.trim().split(/\s+/);
-    const keyPair = await mnemonicToPrivateKey(mnemonicArray);
-    const endpoint = await getHttpEndpoint({ network: 'testnet' });
-    const client = new TonClient({ endpoint, timeout: 30000 });
-
-    const walletContract = WalletContractV4.create({
-      workchain: 0,
-      publicKey: keyPair.publicKey,
-    });
-
-    const wallet = client.open(walletContract);
-    const seqno = await wallet.getSeqno();
-
-    await wallet.sendTransfer({
-      seqno,
-      secretKey: keyPair.secretKey,
-      messages: [
-        internal({
-          to: targetWallet,
-          value: nanoAmount,
-          bounce: false,
-          body: "Withdrawal",
-        })
-      ],
-      sendMode: SendMode.PAY_GAS_SEPARATELY | SendMode.IGNORE_ERRORS,
-    });
-
-    await env.DB.prepare(`UPDATE withdrawals SET status = 'completed' WHERE id = ?`).bind(withdrawalId).run();
-
-    return new Response(JSON.stringify({
-      success: true,
-      message: '提现成功',
-      addr: targetWallet
-    }));
-
-  } catch (err: any) {
-    if (hasDeducted && user_id && totalDeduction > 0) {
+      await contract.sendTransfer({
+        secretKey: keyPair.secretKey,
+        seqno,
+        messages: [
+          internal({
+            to: toAddress,
+            value: sendAmount,
+            body: comment('DePIN Hub Withdrawal'),
+            bounce: false,
+          }),
+        ],
+      });
+    } catch (error: unknown) {
       try {
-        await env.DB.prepare("UPDATE users SET balance = balance + ? WHERE id = ?")
-          .bind(totalDeduction, user_id).run();
-      } catch (refundErr) {
-        console.error("退款暴毙:", refundErr);
+        await env.DB.prepare('UPDATE users SET balance = balance + ? WHERE tg_id = ?')
+          .bind(requestedAmount, user_id).run();
+        if (withdrawalId) {
+          await env.DB.prepare("UPDATE withdrawals SET status = 'refunded', error = ? WHERE id = ?")
+            .bind(error instanceof Error ? error.message : String(error), withdrawalId).run();
+        }
+      } catch {
+        if (withdrawalId) {
+          await env.DB.prepare("UPDATE withdrawals SET status = 'failed', error = ? WHERE id = ?")
+            .bind(error instanceof Error ? error.message : String(error), withdrawalId).run();
+        }
+      }
+
+      throw new HttpError(500, '链上打款失败，余额已退回');
+    }
+
+    if (withdrawalId) {
+      try {
+        await env.DB.prepare("UPDATE withdrawals SET status = 'completed' WHERE id = ?")
+          .bind(withdrawalId).run();
+      } catch (e) {
+        console.error(`[CRITICAL] 提现已链上成功但本地状态更新失败 withdrawalId=${withdrawalId}:`, e);
+        try {
+          await env.DB.prepare(
+            "INSERT INTO withdrawal_reconciliation_queue (withdrawal_id, user_id, amount, error, created_at) VALUES (?, ?, ?, ?, datetime('now'))"
+          ).bind(withdrawalId, user_id, requestedAmount, e instanceof Error ? e.message : String(e)).run();
+        } catch {
+          try {
+            await env.DB.prepare("UPDATE withdrawals SET error = ? WHERE id = ?")
+              .bind(`[CRITICAL] completed更新失败且对账队列写入失败: ${e instanceof Error ? e.message : String(e)}`, withdrawalId).run();
+          } catch {
+            // 连 withdrawals.error 也写不进去，只能靠日志
+          }
+        }
       }
     }
 
-    console.error('[Withdraw] 请求处理失败:', err);
-    return new Response(JSON.stringify({
-      error: "提现失败，余额已退回",
-      detail: err.message
-    }), { status: 500 });
+    return jsonResponse({
+      success: true,
+      amount_ton: Number(sendAmount) / 1e9,
+      amount_depin: requestedAmount,
+      message: '提现成功'
+    });
+
+  } catch (err: any) {
+    console.error('提现失败:', err);
+    return unknownErrorToResponse(err);
   }
 }

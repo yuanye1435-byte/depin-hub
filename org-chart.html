@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>组织架构系统-静态强制边框版</title>
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+    <style>
+        body, html {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            background-color: #F8FAFC;
+            font-family: sans-serif;
+            overflow: hidden;
+        }
+        #container {
+            width: 100%;
+            height: 100%;
+        }
+    </style>
+</head>
+<body>
+    <div id="container"></div>
+
+    <script>
+        var dom = document.getElementById('container');
+        var myChart = echarts.init(dom, null, {
+            renderer: 'canvas',
+            useDirtyRect: false
+        });
+
+        var rawData = {
+            name: '董事长',
+            children: [{
+                name: '总经理',
+                children: [{
+                    name: '副总经理',
+                    children: [
+                        { name: '前厅部', children: [{ name: '前厅主管', children: [{ name: '收银员' }] }] },
+                        { name: '餐饮部', children: [{ name: '餐厅主管', children: [{ name: '服务员' }] }] },
+                        { name: '销售部', children: [{ name: '销售员' }] },
+                        { name: '客房经理', children: [{ name: '领班', children: [{ name: '服务员' }] }] },
+                        { name: '工程经理', children: [{ name: '工程员' }] },
+                        { name: '人事部', children: [{ name: '人事专员' }] },
+                        { name: '后厨', children: [{ name: '厨师' }] },
+                        { name: '财务部', children: [{ name: '会计' }, { name: '出纳' }] },
+                        { name: '安保部', children: [{ name: '安保经理', children: [{ name: '安保人员' }] }] }
+                    ]
+                }]
+            }]
+        };
+
+        function getNodeStyle(level, hasChildren) {
+            var configs = [
+                {
+                    bg: '#1E3A8A',
+                    color: '#FFFFFF',
+                    borderColor: '#000000',
+                    borderWidth: 4,
+                    borderRadius: 12,
+                    width: 170,
+                    height: 56,
+                    fontSize: 18
+                },
+                {
+                    bg: '#FFFFFF',
+                    color: '#000000',
+                    borderColor: '#2563EB',
+                    borderWidth: 4,
+                    borderRadius: 10,
+                    width: 150,
+                    height: 52,
+                    fontSize: 16
+                },
+                {
+                    bg: '#FFFFFF',
+                    color: '#000000',
+                    borderColor: '#F59E0B',
+                    borderWidth: 4,
+                    borderRadius: 10,
+                    width: 145,
+                    height: 50,
+                    fontSize: 15
+                },
+                {
+                    bg: '#FFFFFF',
+                    color: '#000000',
+                    borderColor: '#10B981',
+                    borderWidth: 3,
+                    borderRadius: 8,
+                    width: 130,
+                    height: 46,
+                    fontSize: 14
+                },
+                {
+                    bg: '#FFFFFF',
+                    color: '#000000',
+                    borderColor: '#64748B',
+                    borderWidth: 3,
+                    borderRadius: 8,
+                    width: 120,
+                    height: 42,
+                    fontSize: 13
+                },
+                {
+                    bg: '#E2E8F0',
+                    color: '#000000',
+                    borderColor: '#475569',
+                    borderWidth: 3,
+                    borderRadius: 6,
+                    width: 110,
+                    height: 38,
+                    fontSize: 12
+                }
+            ];
+
+            var style = configs[Math.min(level, configs.length - 1)];
+
+            if (!hasChildren) {
+                return {
+                    bg: '#F8FAFC',
+                    color: style.color,
+                    borderColor: style.borderColor,
+                    borderWidth: style.borderWidth,
+                    borderRadius: style.borderRadius,
+                    width: Math.max(style.width - 10, 100),
+                    height: Math.max(style.height - 4, 36),
+                    fontSize: Math.max(style.fontSize - 1, 12)
+                };
+            }
+
+            return style;
+        }
+
+        function decorateTree(node, level) {
+            level = level || 0;
+            var hasChildren = Array.isArray(node.children) && node.children.length > 0;
+            var style = getNodeStyle(level, hasChildren);
+
+            node.symbol = 'roundRect';
+            node.symbolSize = [style.width, style.height];
+            node.itemStyle = {
+                color: style.bg,
+                borderColor: style.borderColor,
+                borderWidth: style.borderWidth,
+                borderRadius: style.borderRadius
+            };
+            node.label = {
+                show: true,
+                position: 'inside',
+                color: style.color,
+                fontSize: style.fontSize,
+                fontWeight: 'bold',
+                align: 'center',
+                verticalAlign: 'middle',
+                width: style.width - 20,
+                overflow: 'break',
+                lineHeight: 18
+            };
+
+            if (hasChildren) {
+                node.children = node.children.map(function(child) {
+                    return decorateTree(child, level + 1);
+                });
+            }
+
+            return node;
+        }
+
+        var data = decorateTree(JSON.parse(JSON.stringify(rawData)), 0);
+
+        var option = {
+            toolbox: {
+                show: true,
+                feature: {
+                    saveAsImage: { pixelRatio: 4 }
+                },
+                right: 40,
+                top: 30
+            },
+            series: [{
+                type: 'tree',
+                data: [data],
+                top: '8%',
+                left: '5%',
+                bottom: '8%',
+                right: '5%',
+                roam: true,
+                expandAndCollapse: false,
+                orient: 'TB',
+                edgeShape: 'polyline',
+                symbolKeepAspect: false,
+                lineStyle: {
+                    color: '#1E293B',
+                    width: 2
+                },
+                label: {
+                    position: 'inside'
+                },
+                leaves: {
+                    label: {
+                        position: 'inside'
+                    }
+                },
+                emphasis: {
+                    focus: 'descendant'
+                },
+                initialTreeDepth: -1,
+                animationDuration: 500,
+                animationDurationUpdate: 500
+            }]
+        };
+
+        myChart.setOption(option);
+        window.addEventListener('resize', function () {
+            myChart.resize();
+        });
+    </script>
+</body>
+</html>

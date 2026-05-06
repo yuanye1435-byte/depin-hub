@@ -1,172 +1,144 @@
-import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
+import { HttpError, jsonResponse, unknownErrorToResponse } from './utils/http';
+import { requireTelegramUser } from './utils/telegram';
+import { getTonReceiverWallet } from './utils/ton-network';
+import { decodeTransactionHash, verifyTonTransactionOnChain } from './utils/ton-transactions';
+import {
+  buildDeviceUpgradeComment,
+  UPGRADE_PAYMENT_AMOUNT_NANO,
+} from '../../shared/ton-payments';
 
-const FETCH_TIMEOUT = 15000;
-
-function fetchWithTimeout(url: string, options: RequestInit = {}): Promise<Response> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
-  
-  return fetch(url, {
-    ...options,
-    signal: controller.signal
-  }).finally(() => clearTimeout(timeoutId));
+interface D1RunResult {
+  meta?: {
+    changes?: number;
+  };
 }
 
-async function processPaymentVerification(
-  env: any,
-  hash: string,
-  user_id: string,
-  device_id: number
-): Promise<void> {
-  const TON_API_KEY = env.TON_API_KEY || '';
-  const TON_API_URL = 'https://testnet.toncenter.com/api/v2/getTransactionByHash';
-  let txData: any = null;
-  let attempts = 0;
-  const maxAttempts = 5;
-  const retryDelay = 3000;
-
-  while (attempts < maxAttempts) {
-    try {
-      const response = await fetchWithTimeout(
-        `${TON_API_URL}?hash=${encodeURIComponent(hash)}&apikey=${TON_API_KEY}`,
-        { method: 'GET' }
-      );
-      txData = await response.json();
-      
-      if (txData && txData.ok === true) {
-        break;
-      }
-    } catch (e) {
-      console.log(`链上查询第 ${attempts + 1} 次失败:`, e);
-    }
-    
-    attempts++;
-    if (attempts < maxAttempts) {
-      await new Promise(resolve => setTimeout(resolve, retryDelay));
-    }
-  }
-
-  if (!txData || txData.ok !== true) {
-    console.log('链上查询失败，稍后重试');
-    return;
-  }
-
-  const transaction = txData.result;
-  if (!transaction || transaction.status !== 'finalized') {
-    console.log('交易未确认');
-    return;
-  }
-
-  const toAddress = transaction.in_msg?.destination;
-  const expectedAddress = env.TESTNET_WALLET_ADDRESS || '0QB-xdrab9UjchXqnlWSGec_ZxiX_jwI50qCOAyucNtJEtdq';
-  
-  if (!toAddress || toAddress !== expectedAddress) {
-    console.log('接收地址不匹配');
-    return;
-  }
-
-  const amount = transaction.in_msg?.value;
-  const expectedAmount = '10000000';
-  if (!amount || amount !== expectedAmount) {
-    console.log('金额不正确');
-    return;
-  }
-
-  await env.DB.exec(`BEGIN`);
-  try {
-    await env.DB.prepare(
-      'INSERT INTO payments (tx_hash, user_id, device_id, amount, created_at) VALUES (?, ?, ?, ?, datetime(?))'
-    ).bind(hash, user_id, device_id, amount, 'now').run();
-
-    await env.DB.prepare(
-      'UPDATE devices SET tier = ?, hashrate = ? WHERE id = ?'
-    ).bind('Pro', 5.0, device_id).run();
-
-    await env.DB.exec(`COMMIT`);
-    console.log('支付验证成功，设备已升级');
-  } catch (dbError) {
-    await env.DB.exec(`ROLLBACK`);
-    console.error('数据库操作失败:', dbError);
-  }
+interface D1Statement {
+  bind(...v: unknown[]): D1Statement;
+  run(): Promise<D1RunResult>;
+  first(): Promise<Record<string, any> | null>;
 }
 
-export async function onRequestPost(context: any) {
+interface D1Binding {
+  exec(query: string): Promise<unknown>;
+  prepare(query: string): D1Statement;
+}
+
+interface EnvBindings {
+  TON_NETWORK?: string;
+  TONCENTER_API_KEY?: string;
+  TON_API_KEY?: string;
+  MAINNET_TON_API_KEY?: string;
+  TESTNET_TON_API_KEY?: string;
+  RECEIVER_WALLET?: string;
+  BOT_TOKEN?: string;
+  DB?: D1Binding;
+}
+
+export async function onRequestPost(context: { request: Request; env: EnvBindings }) {
   const { request, env } = context;
-  
+
   try {
-    const initData = getInitDataFromRequest(request);
-    const debugKey = getDebugKeyFromRequest(request);
-    
-    if (!initData && !debugKey && !env.DEBUG_BYPASS) {
-      return new Response(JSON.stringify({ success: false, error: '缺少授权' }), { status: 401 });
-    }
+    const { verifiedUser } = await requireTelegramUser(context);
+    const { boc, user_id, device_id } = await request.json() as { boc: string; user_id: string; device_id: string | number };
 
-    const verifiedUser = await verifyTelegramAuth(
-      initData || '', 
-      env.BOT_TOKEN, 
-      env.DEBUG_BYPASS === 'true',
-      debugKey || undefined
-    );
-
-    const { boc, user_id, device_id } = await request.json();
-    
     if (!boc || !user_id || !device_id) {
-      return new Response(JSON.stringify({ success: false, error: '参数不完整' }), { status: 400 });
+      throw new HttpError(400, '参数不完整');
     }
 
     if (user_id !== verifiedUser.user_id) {
-      return new Response(JSON.stringify({ success: false, error: '用户不匹配' }), { status: 403 });
+      throw new HttpError(403, '用户不匹配');
     }
 
-    const hash = boc;
-
-    const existing = await env.DB.prepare(
-      'SELECT * FROM payments WHERE tx_hash = ?'
-    ).bind(hash).first();
-
-    if (existing) {
-      return new Response(JSON.stringify({ success: false, error: '该交易已处理过' }), { status: 409 });
+    const db = env.DB;
+    if (!db) {
+      throw new Error('数据库未配置');
     }
 
-    if (env.DEBUG_BYPASS === 'true' || debugKey) {
-      await env.DB.exec(`BEGIN`);
-      try {
-        await env.DB.prepare(
-          'INSERT INTO payments (tx_hash, user_id, device_id, amount, created_at) VALUES (?, ?, ?, ?, datetime(?))'
-        ).bind(hash, user_id, device_id, '10000000', 'now').run();
+    const txHash = decodeTransactionHash(boc);
+    if (txHash.length < 32) {
+      throw new HttpError(400, '无效的交易凭证');
+    }
 
-        await env.DB.prepare(
-          'UPDATE devices SET tier = ?, hashrate = ? WHERE id = ?'
-        ).bind('Pro', 5.0, device_id).run();
+    const alreadyUsed = await db.prepare(
+      'SELECT 1 FROM transactions WHERE tx_hash = ?'
+    ).bind(txHash).first();
+    if (alreadyUsed) {
+      throw new HttpError(400, '该交易已被使用，请勿重复提交');
+    }
 
-        await env.DB.exec(`COMMIT`);
+    // 2. 检查设备归属和当前等级 (先于昂贵的链上轮询)
+    const device = await db.prepare(
+      'SELECT user_id, tier, hashrate FROM devices WHERE id = ?'
+    ).bind(device_id).first();
 
-        return new Response(JSON.stringify({ 
-          success: true, 
-          message: '开发者模式：支付验证成功，设备已升级' 
-        }), { status: 200 });
-      } catch (dbError) {
-        await env.DB.exec(`ROLLBACK`);
-        throw dbError;
+    if (!device) {
+      throw new HttpError(404, '设备不存在');
+    }
+
+    if (String(device.user_id) !== user_id) {
+      throw new HttpError(403, '无权升级该设备');
+    }
+
+    const isAlreadyPro = String(device.tier || '').toLowerCase() === 'pro' || Number(device.hashrate || 0) >= 5;
+    if (isAlreadyPro) {
+      throw new HttpError(400, '该设备已是 PRO');
+    }
+
+    // 3. 轮询链上交易
+    const expectedComment = buildDeviceUpgradeComment(user_id, device_id);
+    const verifiedPayment = await verifyTonTransactionOnChain(env, {
+      transactionBoc: boc,
+      expectedAmount: UPGRADE_PAYMENT_AMOUNT_NANO,
+      expectedComment,
+      receiverWallet: getTonReceiverWallet(env),
+      attempts: 4,
+      pollDelayMs: 3000,
+      timeoutSec: 86400,
+      limit: 20,
+    }).catch((e) => {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.includes('未找到') || msg.includes('无效的交易凭证')) {
+        return null;
       }
+      throw e;
+    });
+
+    if (!verifiedPayment) {
+      throw new HttpError(404, '未找到与当前交易哈希匹配的收款记录，请确认链上支付已到账');
     }
 
-    if (context.waitUntil) {
-      context.waitUntil(processPaymentVerification(env, hash, user_id, device_id));
-    } else {
-      processPaymentVerification(env, hash, user_id, device_id).catch(console.error);
+    await db.exec('BEGIN');
+    try {
+      await db.prepare(
+        "INSERT INTO transactions (tx_hash, user_id, amount, type, status, created_at) VALUES (?, ?, ?, 'upgrade', 'confirmed', datetime('now'))"
+      ).bind(verifiedPayment.txHash, user_id, UPGRADE_PAYMENT_AMOUNT_NANO).run();
+
+      const updateResult = await db.prepare(
+        'UPDATE devices SET tier = ?, hashrate = ? WHERE id = ? AND user_id = ?'
+      ).bind('Pro', 5.0, device_id, user_id).run();
+
+      if (Number(updateResult?.meta?.changes || 0) === 0) {
+        throw new Error('设备升级失败');
+      }
+
+      await db.exec('COMMIT');
+    } catch (dbError) {
+      await db.exec('ROLLBACK');
+      throw dbError;
     }
 
-    return new Response(JSON.stringify({ 
-      success: true, 
-      message: '正在后台核实，请稍后刷新' 
-    }), { status: 202 });
-
-  } catch (error: any) {
-    console.error('支付验证失败:', error);
-    return new Response(JSON.stringify({ 
-      success: false, 
-      error: error.message || '服务器内部错误' 
-    }), { status: 500 });
+    return jsonResponse({
+      success: true,
+      message: '支付验证成功，设备已升级'
+    }, { status: 200 });
+  } catch (error: unknown) {
+    console.error('[Verify] 支付验证失败:', error);
+    const response = unknownErrorToResponse(error);
+    const payload = JSON.parse(await response.text()) as Record<string, unknown>;
+    return jsonResponse({
+      success: false,
+      ...payload,
+    }, { status: response.status });
   }
 }

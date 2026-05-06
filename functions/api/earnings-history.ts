@@ -1,31 +1,21 @@
-import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
+import { HttpError, unknownErrorToResponse, jsonResponse } from './utils/http';
+import { requireTelegramUser } from './utils/telegram';
 
 export async function onRequestGet(context: any) {
-  const { request, env } = context;
-
-  const initData = getInitDataFromRequest(request);
-  const debugKey = getDebugKeyFromRequest(request);
-
-  if (!initData && !debugKey && !env.DEBUG_BYPASS) {
-    return new Response(JSON.stringify({ error: "Missing X-Telegram-Init-Data header" }), { status: 401 });
-  }
-
-  const { user_id } = await verifyTelegramAuth(
-    initData || '',
-    env.BOT_TOKEN,
-    env.DEBUG_BYPASS === 'true',
-    debugKey || undefined
-  );
+  const { env } = context;
 
   try {
+    const { user_id } = await requireTelegramUser(context);
+
     const { results } = await env.DB.prepare(
       "SELECT id, amount, device_id, created_at FROM earnings_log WHERE user_id = ? ORDER BY created_at DESC LIMIT 20"
     ).bind(user_id).all();
 
-    return new Response(JSON.stringify(results || []), {
-      headers: { "Content-Type": "application/json" }
-    });
-  } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+    return jsonResponse(results || []);
+  } catch (err: unknown) {
+    if (err instanceof HttpError) {
+      return unknownErrorToResponse(err);
+    }
+    return unknownErrorToResponse(new HttpError(500, err instanceof Error ? err.message : '未知错误'));
   }
 }

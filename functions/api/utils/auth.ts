@@ -10,32 +10,47 @@ export interface VerifiedUser {
   user: TelegramUser;
 }
 
-const DEBUG_USER_ID = '8790610473';
-const DEBUG_USER: TelegramUser = {
-  id: 8790610473,
-  first_name: 'YuanYe',
-  last_name: 'Owner',
-  username: 'YuanYe_Owner'
-};
-const DEBUG_KEY = 'depin_dev_2026_secret_key';
+const MAX_INIT_DATA_AGE_SECONDS = 24 * 60 * 60;
+
+function timingSafeEqualHex(left: string, right: string): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) {
+    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  }
+
+  return diff === 0;
+}
 
 export async function verifyTelegramAuth(
-  initData: string, 
+  initData: string,
   botToken: string,
-  debugBypass?: boolean,
-  debugKey?: string
 ): Promise<VerifiedUser> {
-  if (debugBypass || debugKey === DEBUG_KEY) {
-    console.log('🔧 Developer mode bypass enabled - returning mock user');
-    return {
-      user_id: DEBUG_USER_ID,
-      user: DEBUG_USER
-    };
+  if (!botToken?.trim()) {
+    throw new Error('Missing Telegram bot token');
   }
 
   const params = new URLSearchParams(initData);
   const hash = params.get('hash');
+  const authDateRaw = params.get('auth_date');
   params.delete('hash');
+
+  if (!hash) {
+    throw new Error('Missing Telegram hash');
+  }
+
+  const authDate = Number(authDateRaw);
+  if (!Number.isFinite(authDate) || authDate <= 0) {
+    throw new Error('Missing Telegram auth_date');
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - authDate) > MAX_INIT_DATA_AGE_SECONDS) {
+    throw new Error('Telegram authentication expired');
+  }
 
   const dataCheckString = Array.from(params.entries())
     .sort(([a], [b]) => a.localeCompare(b))
@@ -74,7 +89,7 @@ export async function verifyTelegramAuth(
     .map(b => b.toString(16).padStart(2, '0'))
     .join('');
 
-  if (hash !== expectedHash) {
+  if (!timingSafeEqualHex(hash, expectedHash)) {
     throw new Error('Invalid Telegram authentication');
   }
 
@@ -93,8 +108,4 @@ export async function verifyTelegramAuth(
 
 export function getInitDataFromRequest(request: Request): string | null {
   return request.headers.get('X-Telegram-Init-Data');
-}
-
-export function getDebugKeyFromRequest(request: Request): string | null {
-  return request.headers.get('X-Debug-Key');
 }

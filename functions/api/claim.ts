@@ -9,62 +9,85 @@ if (typeof globalThis.self === 'undefined') {
   (globalThis as any).self = globalThis;
 }
 
-import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
+import { HttpError, jsonResponse, unknownErrorToResponse } from './utils/http';
+import { getClaimAvailability, getMembershipStatusFromUser, recordSuccessfulClaimAt } from './utils/membership';
+import { issueReferralReward } from './utils/rewards';
+import { requireTelegramUser } from './utils/telegram';
+import { getTonCenterApiKey, getTonCenterJsonRpcUrl, getTonNetwork } from './utils/ton-network';
+import { normalizeTonAddress } from './utils/ton';
+import { findUserByExternalId, getDirectInviter } from './utils/user';
+
+const CLAIM_LOCK_TIMEOUT_SECONDS = 300;
+
+async function acquireClaimLock(db: any, userId: string): Promise<boolean> {
+  await db.prepare(`
+    DELETE FROM claim_locks
+    WHERE user_id = ?
+      AND locked_at <= datetime('now', ?)
+  `).bind(userId, `-${CLAIM_LOCK_TIMEOUT_SECONDS} seconds`).run();
+
+  const result = await db.prepare(`
+    INSERT OR IGNORE INTO claim_locks (user_id, locked_at)
+    VALUES (?, CURRENT_TIMESTAMP)
+  `).bind(userId).run();
+
+  return Number(result?.meta?.changes || 0) > 0;
+}
+
+async function releaseClaimLock(db: any, userId: string): Promise<void> {
+  await db.prepare(`DELETE FROM claim_locks WHERE user_id = ?`).bind(userId).run();
+}
 
 export async function onRequestPost(context: any) {
   const { request, env } = context;
 
   try {
-    const initData = getInitDataFromRequest(request);
-    const debugKey = getDebugKeyFromRequest(request);
-
-    if (!initData && !debugKey && !env.DEBUG_BYPASS) {
-      return new Response(JSON.stringify({ error: "Missing X-Telegram-Init-Data header" }), { status: 401 });
-    }
-
-    const { user_id } = await verifyTelegramAuth(
-      initData || '',
-      env.BOT_TOKEN,
-      env.DEBUG_BYPASS === 'true',
-      debugKey || undefined
-    );
+    const { user_id } = await requireTelegramUser(context);
 
     const body: any = await request.json();
     const { userAddress } = body;
 
     if (!userAddress) {
-      return new Response(JSON.stringify({ error: "缺少用户收款地址", received: body }), { status: 400 });
+      throw new HttpError(400, '缺少用户收款地址', { received: body });
     }
 
-    const WITHDRAW_MNEMONIC = env.WITHDRAW_MNEMONIC;
+    const userInfo = await findUserByExternalId(env.DB, user_id, 'is_pro');
+    const membership = getMembershipStatusFromUser(userInfo);
+
+    let normalizedAddress: string;
+    try {
+      normalizedAddress = normalizeTonAddress(userAddress);
+    } catch {
+      throw new HttpError(400, '收款地址无效');
+    }
+
+    const claimAvailability = await getClaimAvailability(env.DB, user_id, membership);
+    if (!claimAvailability.claimAvailableNow && claimAvailability.nextClaimAvailableAt) {
+      throw new HttpError(
+        429,
+        `${membership.displayName} 提现间隔为 ${membership.capabilities.claimCadenceHours} 小时，请稍后再试`,
+        {
+          next_claim_available_at: claimAvailability.nextClaimAvailableAt,
+          claim_cadence_hours: membership.capabilities.claimCadenceHours,
+        }
+      );
+    }
+
+    const WITHDRAW_MNEMONIC = env.WITHDRAW_MNEMONIC ?? env.HOT_WALLET_MNEMONIC;
     if (!WITHDRAW_MNEMONIC) {
-      return new Response(JSON.stringify({ error: "服务器配置错误：缺少提现助记词" }), { status: 500 });
+      throw new HttpError(500, '服务器配置错误：缺少提现助记词');
     }
 
     const { mnemonicToWalletKey } = await import('@ton/crypto');
     const { WalletContractV4, TonClient, toNano, Address } = await import('@ton/ton');
     const { internal, comment } = await import('@ton/core');
 
-    const lockResult = await env.DB.prepare(`
-      INSERT INTO claim_locks (user_id, locked_at)
-      VALUES (?, CURRENT_TIMESTAMP)
-      ON CONFLICT(user_id) DO UPDATE SET locked_at = CURRENT_TIMESTAMP
-    `).bind(user_id).run();
-
-    if (!lockResult.success) {
-      return new Response(JSON.stringify({ error: "获取提现锁失败" }), { status: 429 });
+    const lockAcquired = await acquireClaimLock(env.DB, user_id);
+    if (!lockAcquired) {
+      throw new HttpError(429, '已有提现请求处理中，请稍后再试');
     }
 
     try {
-      const lockCheck = await env.DB.prepare(`
-        SELECT locked_at FROM claim_locks WHERE user_id = ?
-      `).bind(user_id).all();
-
-      if (lockCheck.results.length === 0) {
-        await env.DB.prepare(`DELETE FROM claim_locks WHERE user_id = ?`).bind(user_id).run();
-        return new Response(JSON.stringify({ error: "系统繁忙，请稍后重试" }), { status: 429 });
-      }
-
       const { results: totalResult } = await env.DB.prepare(`
         SELECT SUM(earnings) as total FROM devices WHERE user_id = ?
       `).bind(user_id).all();
@@ -72,48 +95,94 @@ export async function onRequestPost(context: any) {
       const total = totalResult[0]?.total || 0;
 
       if (total <= 0) {
-        await env.DB.prepare(`DELETE FROM claim_locks WHERE user_id = ?`).bind(user_id).run();
-        return new Response(JSON.stringify({ error: "余额为 0，没钱可提" }), { status: 400 });
+        throw new HttpError(400, '余额为 0，没钱可提');
       }
 
       const sendAmount = toNano((total * 0.01).toFixed(9));
 
-      try {
-        const keyPair = await mnemonicToWalletKey(WITHDRAW_MNEMONIC.split(' '));
-        const wallet = WalletContractV4.create({ publicKey: keyPair.publicKey, workchain: 0 });
+      const keyPair = await mnemonicToWalletKey(WITHDRAW_MNEMONIC.split(' '));
+      const wallet = WalletContractV4.create({ publicKey: keyPair.publicKey, workchain: 0 });
 
-        const clientOptions: any = {
-          endpoint: 'https://testnet.toncenter.com/api/v2/jsonRPC',
-          timeout: 30000
-        };
-        if (env.TONCENTER_API_KEY && env.TONCENTER_API_KEY.trim()) {
-          clientOptions.apiKey = env.TONCENTER_API_KEY;
+      const network = getTonNetwork(env);
+      const clientOptions: any = {
+        endpoint: getTonCenterJsonRpcUrl(network),
+        timeout: 30000
+      };
+      const apiKey = getTonCenterApiKey(env, network);
+      if (apiKey) {
+        clientOptions.apiKey = apiKey;
+      }
+      const client = new TonClient(clientOptions);
+      const contract = client.open(wallet);
+
+      let seqno = 0;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const seqnoPromise = contract.getSeqno();
+          seqno = await Promise.race([
+            seqnoPromise,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('获取 seqno 超时')), 20000))
+          ]);
+          break;
+        } catch (e) {
+          if (attempt === 2) throw e;
+          await new Promise(r => setTimeout(r, 1000));
         }
-        const client = new TonClient(clientOptions);
+      }
 
-        const contract = client.open(wallet);
-        
-        console.log('准备获取钱包 seqno...');
-        let seqno = 0;
-        for (let attempt = 1; attempt <= 2; attempt++) {
+      const toAddress = Address.parse(normalizedAddress);
+
+      const CLAIM_PENDING_STALE_MS = 10 * 60 * 1000;
+
+      const pendingRecord = await env.DB.prepare(`
+        SELECT tx_hash, created_at FROM transactions
+        WHERE user_id = ? AND type = 'claim' AND status = 'pending'
+        ORDER BY created_at DESC LIMIT 1
+      `).bind(user_id).first();
+
+      if (pendingRecord) {
+        const age = Date.now() - new Date(pendingRecord.created_at + 'Z').getTime();
+        if (age > CLAIM_PENDING_STALE_MS) {
+          let staleMarked = false;
           try {
-            const seqnoPromise = contract.getSeqno();
-            seqno = await Promise.race([
-              seqnoPromise,
-              new Promise<never>((_, reject) => setTimeout(() => reject(new Error('获取 seqno 超时')), 20000))
-            ]);
-            console.log(`获取 seqno 成功: ${seqno}`);
-            break;
-          } catch (e) {
-            if (attempt === 2) throw e;
-            console.log(`第 ${attempt} 次获取 seqno 失败，重试中...`);
-            await new Promise(r => setTimeout(r, 1000));
+            await env.DB.prepare(`UPDATE transactions SET status = 'stale_failed' WHERE tx_hash = ?`)
+              .bind(pendingRecord.tx_hash).run();
+            staleMarked = true;
+          } catch (e: unknown) {
+            console.error(`[CRITICAL] 标记 claim pending stale_failed 失败 tx_hash=${pendingRecord.tx_hash}:`, e);
           }
+          throw new HttpError(429, `上一笔提现状态异常（${staleMarked ? '已标记为需人工核查' : '无法标记，需紧急排查'}），请联系客服确认链上到账后再试`);
         }
+        throw new HttpError(429, '提现请求已处理，请稍后查看链上到账');
+      }
 
-        const toAddress = Address.parse(userAddress);
-        console.log(`准备打款到地址: ${userAddress}, 金额: ${sendAmount}`);
+      const staleFailedRecord = await env.DB.prepare(`
+        SELECT tx_hash FROM transactions
+        WHERE user_id = ? AND type = 'claim' AND status = 'stale_failed'
+        ORDER BY created_at DESC LIMIT 1
+      `).bind(user_id).first();
+      if (staleFailedRecord) {
+        throw new HttpError(429, '上一笔提现状态异常（需人工核查），请联系客服确认链上到账后再试');
+      }
 
+      const recentConfirmed = await env.DB.prepare(`
+        SELECT 1 FROM transactions
+        WHERE user_id = ? AND type = 'claim' AND status = 'confirmed'
+        AND created_at > datetime('now', '-5 minutes')
+        LIMIT 1
+      `).bind(user_id).first();
+
+      if (recentConfirmed) {
+        throw new HttpError(429, '提现请求已处理，请稍后查看链上到账');
+      }
+
+      const claimRef = `claim-${user_id}-${Date.now()}`;
+      await env.DB.prepare(`
+        INSERT INTO transactions (tx_hash, user_id, amount, type, status, created_at)
+        VALUES (?, ?, ?, 'claim', 'pending', datetime('now'))
+      `).bind(claimRef, user_id, total).run();
+
+      try {
         await contract.sendTransfer({
           secretKey: keyPair.secretKey,
           seqno: seqno,
@@ -126,66 +195,53 @@ export async function onRequestPost(context: any) {
             })
           ]
         });
-
-        console.log('链上打款成功');
-
-      } catch (error: any) {
-        const errorDetail = `链上报错: ${error.message || '未知错误'} | 详情: ${JSON.stringify(error)}`;
-        console.error('TON 打款细节错误:', error);
-        
-        await env.DB.prepare('DELETE FROM claim_locks WHERE user_id = ?').bind(user_id).run();
-        
-        return new Response(JSON.stringify({ error: errorDetail }), { status: 500 });
+      } catch (transferError) {
+        await env.DB.prepare(`
+          UPDATE transactions SET status = 'failed'
+          WHERE tx_hash = ? AND status = 'pending'
+        `).bind(claimRef).run().catch((markErr: unknown) => {
+          console.error(`[CRITICAL] 标记 claim pending→failed 失败 claimRef=${claimRef}:`, markErr);
+        });
+        throw transferError;
       }
 
       await env.DB.prepare(`
-        UPDATE devices SET earnings = 0 WHERE user_id = ?
+        UPDATE devices SET earnings = 0 WHERE user_id = ? AND earnings > 0
       `).bind(user_id).run();
 
-      const referral = await env.DB.prepare(`
-        SELECT inviter_id FROM referrals WHERE invitee_id = ?
-      `).bind(user_id).all();
+      await env.DB.prepare(`
+        UPDATE transactions SET status = 'confirmed'
+        WHERE tx_hash = ? AND status = 'pending'
+      `).bind(claimRef).run();
 
       let referralBonus = 0;
-      if (referral.results && referral.results.length > 0) {
-        const inviterId = referral.results[0].inviter_id;
+      const inviterId = await getDirectInviter(env.DB, user_id);
+      if (inviterId) {
         referralBonus = total * 0.1;
-
-        const existingReward = await env.DB.prepare(`
-          SELECT id, earnings FROM devices WHERE user_id = ? AND device_name = '✨ Referral Reward'
-        `).bind(inviterId).all();
-
-        if (existingReward.results && existingReward.results.length > 0) {
-          await env.DB.prepare(`
-            UPDATE devices SET earnings = earnings + ? WHERE user_id = ? AND device_name = '✨ Referral Reward'
-          `).bind(referralBonus, inviterId).run();
-        } else {
-          await env.DB.prepare(`
-            INSERT INTO devices (user_id, device_name, earnings, status) VALUES (?, '✨ Referral Reward', ?, 'online')
-          `).bind(inviterId, referralBonus).run();
-        }
+        await issueReferralReward(env.DB, inviterId, referralBonus);
       }
 
-      await env.DB.prepare(`DELETE FROM claim_locks WHERE user_id = ?`).bind(user_id).run();
+      await recordSuccessfulClaimAt(env.DB, user_id);
 
-      return new Response(JSON.stringify({
+      return jsonResponse({
         success: true,
         claimed: total,
         sent_ton: Number(sendAmount) / 1e9,
         referral_bonus: referralBonus,
+        next_claim_cadence_hours: membership.capabilities.claimCadenceHours,
         message: `成功提现 ${total.toFixed(4)} DEPIN，已打款 ${(total * 0.01).toFixed(6)} TON 至链上`
-      }), {
-        headers: { "Content-Type": "application/json" }
       });
 
-    } catch (dbError: any) {
-      await env.DB.prepare(`DELETE FROM claim_locks WHERE user_id = ?`).bind(user_id).run();
-      console.error('数据库操作失败:', dbError);
-      return new Response(JSON.stringify({ error: `数据库操作失败: ${dbError.message}` }), { status: 500 });
+    } catch (error: unknown) {
+      console.error('操作失败:', error);
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(500, '操作失败，请稍后重试');
+    } finally {
+      await releaseClaimLock(env.DB, user_id);
     }
 
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('提现失败:', err);
-    return new Response(JSON.stringify({ error: err.message }), { status: err.message.includes('auth') ? 401 : 500 });
+    return unknownErrorToResponse(err);
   }
 }

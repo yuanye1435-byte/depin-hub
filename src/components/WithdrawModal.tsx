@@ -117,7 +117,6 @@ export default function WithdrawModal({
     return {
       'Content-Type': 'application/json',
       'X-Telegram-Init-Data': initData,
-      'X-Debug-Key': 'depin_dev_2026_secret_key',
     };
   };
 
@@ -338,7 +337,7 @@ export default function WithdrawModal({
           {inputNum > 0 && inputNum <= maxWithdraw && (
             <div style={{ marginTop: '4px', display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', fontFamily: 'monospace' }}>
               <span style={{ color: '#555' }}>实际到账</span>
-              <span style={{ color: '#0f5', fontWeight: 'bold' }}>{(inputNum - FEE).toFixed(4)} TON</span>
+              <span style={{ color: '#0f5', fontWeight: 'bold' }}>{inputNum.toFixed(4)} TON</span>
             </div>
           )}
           {!isAmountValid && inputNum > 0 && (
@@ -509,7 +508,7 @@ export default function WithdrawModal({
                 <div style={{ height: '1px', background: '#1a1a1a', margin: '4px 0' }} />
                 <div style={{ display: 'flex', justifyContent: 'space-between', color: '#ffd700', fontWeight: 'bold' }}>
                   <span>实际到账</span>
-                  <span>{(inputNum - FEE).toFixed(4)} TON</span>
+                  <span>{inputNum.toFixed(4)} TON</span>
                 </div>
               </div>
             </div>
@@ -605,7 +604,7 @@ export default function WithdrawModal({
         )}
 
         <p style={{ textAlign: 'center', color: '#333', fontSize: '0.6rem', marginTop: '14px', marginBottom: 0 }}>
-          提现手续费: {FEE.toFixed(2)} DEPIN | 最低提现额: {MIN_WITHDRAW} DEPIN
+          提现手续费: 额外扣除 {FEE.toFixed(2)} TON | 最低提现额: {MIN_WITHDRAW} TON
         </p>
       </div>
     </div>

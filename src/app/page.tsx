@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useState, useRef, useMemo, useCallback } from 'react';
+import { beginCell } from '@ton/core';
 import {
 	TonConnectUIProvider,
 	TonConnectButton,
@@ -9,6 +10,11 @@ import {
 import WithdrawModal from '../components/WithdrawModal';
 import UpgradePro from '../components/UpgradePro';
 import CommissionPanel from '../components/CommissionPanel';
+import {
+	buildDeviceUpgradeComment,
+	DEFAULT_TON_RECEIVER_WALLET,
+	UPGRADE_PAYMENT_AMOUNT_NANO,
+} from '../../shared/ton-payments';
 
 if (typeof window !== 'undefined') {
 	const originalError = console.error;
@@ -18,7 +24,15 @@ if (typeof window !== 'undefined') {
 	};
 }
 
-const CACHE_KEYS = ['depin_user', 'depin_mock_devices', 'depin_withdraw_wallet', 'last_tg_user_id'];
+const CACHE_KEYS = ['depin_user', 'depin_withdraw_wallet', 'last_tg_user_id'];
+
+function buildCommentCell(text: string): string {
+	const body = beginCell()
+		.storeUint(0, 32)
+		.storeStringTail(text)
+		.endCell();
+	return body.toBoc().toString('base64');
+}
 
 function clearAllBusinessCache() {
 	if (typeof window === 'undefined') return;
@@ -37,12 +51,56 @@ const glowStyle: React.CSSProperties = {
 	boxShadow: '0 0 20px rgba(0, 255, 68, 0.3), inset 0 0 20px rgba(0, 255, 68, 0.1)'
 };
 
+type MembershipStatus = {
+	tier: 'free' | 'pro';
+	displayName: string;
+	isPro: boolean;
+	upgradePriceTon: number;
+	capabilities: {
+		dailyTaskLimit: number;
+		rewardMultiplier: number;
+		claimCadenceHours: number;
+		referralDepth: number;
+		leaderboardFeatured: boolean;
+		withdrawalPriority: 'standard' | 'preferred';
+	};
+	benefits: string[];
+};
+
+type TaskQuotaState = {
+	limit: number;
+	completed: number;
+	remaining: number;
+};
+
+type ClaimWindowState = {
+	availableNow: boolean;
+	nextAvailableAt: string | null;
+};
+
+const DEFAULT_FREE_MEMBERSHIP: MembershipStatus = {
+	tier: 'free',
+	displayName: 'Free',
+	isPro: false,
+	upgradePriceTon: 0.01,
+	capabilities: {
+		dailyTaskLimit: 3,
+		rewardMultiplier: 1,
+		claimCadenceHours: 24,
+		referralDepth: 1,
+		leaderboardFeatured: false,
+		withdrawalPriority: 'standard'
+	},
+	benefits: ['基础任务额度', '标准奖励速度', '每日一次提现节奏', '一级邀请关系']
+};
+
 function Dashboard() {
 	const [devices, setDevices] = useState<any[]>([]);
 	const [isLoaded, setIsLoaded] = useState(false);
 	const [name, setName] = useState('');
 	const [balance, setBalance] = useState(0);
 	const [isPro, setIsPro] = useState(false);
+	const [membership, setMembership] = useState<MembershipStatus>(DEFAULT_FREE_MEMBERSHIP);
 	const [user, setUser] = useState(() => {
 		if (typeof window === 'undefined') return { id: 'guest', name: 'Guest' };
 		try {
@@ -73,27 +131,22 @@ function Dashboard() {
 	const [leaderboardLoading, setLeaderboardLoading] = useState(false);
 	const [tasks, setTasks] = useState<any[]>([]);
 	const [tasksLoading, setTasksLoading] = useState(false);
+	const [taskQuota, setTaskQuota] = useState<TaskQuotaState>({ limit: 0, completed: 0, remaining: 0 });
 	const [verifyingTasks, setVerifyingTasks] = useState<Set<number>>(new Set());
 	const [taskProcessing, setTaskProcessing] = useState<Set<number>>(new Set());
+	const [claimWindow, setClaimWindow] = useState<ClaimWindowState>({ availableNow: true, nextAvailableAt: null });
 	const [showWithdrawModal, setShowWithdrawModal] = useState(false);
 	const [isBinding, setIsBinding] = useState(false);
 	const upgradedDevices = useRef<Set<string>>(new Set());
 
 	const userAddress = useTonAddress();
 	const [tonConnectUI] = useTonConnectUI();
-	const isLocalhost = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 	const userSwitchHandled = useRef(false);
 
 	const initAuth = async () => {
 		if (typeof window === 'undefined') { setIsLoading(false); return; }
 		const tg = (window as any).Telegram?.WebApp;
 		if (!tg) {
-			console.log('[Auth] No Telegram SDK, fallback to cache');
-			if (user.id === 'guest' && process.env.NODE_ENV === 'development') {
-				const debugUser = { id: '8790610473', name: '袁野' };
-				setUser(debugUser);
-				localStorage.setItem('depin_user', JSON.stringify(debugUser));
-			}
 			setIsLoading(false);
 			return;
 		}
@@ -138,43 +191,16 @@ function Dashboard() {
 			await new Promise(r => setTimeout(r, 100));
 		}
 		console.log('[Auth] Timeout, fallback');
-		if (process.env.NODE_ENV === 'development') {
-			const debugUser = { id: '8790610473', name: '袁野' };
-			setUser(debugUser);
-			localStorage.setItem('depin_user', JSON.stringify(debugUser));
-			localStorage.setItem('last_tg_user_id', debugUser.id);
-		}
+		setIsLoading(false);
+		return;
 	};
 
 	useEffect(() => { initAuth(); }, []);
 
 	useEffect(() => {
 		if (user.id === 'guest') { setIsLoading(false); return; }
-		if (isLocalhost) {
-			const saved = localStorage.getItem('depin_mock_devices');
-			if (saved) {
-				try { setDevices(JSON.parse(saved)); setIsLoaded(true); setIsLoading(false); }
-				catch { initMockData(); setIsLoading(false); }
-			} else { initMockData(); setIsLoading(false); }
-		} else {
-			setTimeout(() => { refresh().finally(() => { setIsLoaded(true); setIsLoading(false); }); }, 500);
-		}
+		setTimeout(() => { refresh().finally(() => { setIsLoaded(true); setIsLoading(false); }); }, 500);
 	}, [user.id]);
-
-	const initMockData = () => {
-		const defaultDevices = [
-			{ id: 1, device_name: '矿机 Alpha', earnings: 0.88, status: 'online', tier: 'Basic', hashrate: 1.0 },
-			{ id: 2, device_name: '矿机 Beta', earnings: 0.55, status: 'online', tier: 'Basic', hashrate: 1.0 }
-		];
-		setDevices(defaultDevices);
-		localStorage.setItem('depin_mock_devices', JSON.stringify(defaultDevices));
-		setIsLoaded(true);
-	};
-
-	useEffect(() => {
-		if (!isLoaded || !isLocalhost) return;
-		localStorage.setItem('depin_mock_devices', JSON.stringify(devices));
-	}, [devices, isLoaded]);
 
 	useEffect(() => {
 		if (user.id === 'guest') return;
@@ -195,6 +221,17 @@ function Dashboard() {
 	const copyInviteLink = () => {
 		const link = `https://t.me/DePINHub_bot/app?startapp=ref_${user.id}`;
 		navigator.clipboard.writeText(link).then(() => alert('邀请链接已复制到剪贴板！'));
+	};
+
+	const formatDateTime = (value: string | null) => {
+		if (!value) return '';
+		try {
+			const date = new Date(value);
+			if (Number.isNaN(date.getTime())) return value;
+			return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+		} catch {
+			return value;
+		}
 	};
 
 	const getTelegramHeaders = (): Record<string, string> => {
@@ -232,11 +269,33 @@ function Dashboard() {
 				setBalance(newBalance);
 			}
 			if (data.is_pro !== undefined) setIsPro(data.is_pro);
+			if (data.membership) {
+				setMembership(data.membership);
+			} else if (data.is_pro !== undefined) {
+				setMembership(data.is_pro ? {
+					...DEFAULT_FREE_MEMBERSHIP,
+					tier: 'pro',
+					displayName: 'PRO',
+					isPro: true,
+					capabilities: {
+						dailyTaskLimit: 10,
+						rewardMultiplier: 1.5,
+						claimCadenceHours: 12,
+						referralDepth: 2,
+						leaderboardFeatured: true,
+						withdrawalPriority: 'preferred'
+					},
+					benefits: ['更多任务额度', '1.5x 成长奖励倍率', '更快的提现节奏', '二级邀请收益资格', '排行榜展示加成']
+				} : DEFAULT_FREE_MEMBERSHIP);
+			}
+			setClaimWindow({
+				availableNow: data.claim_available_now !== false,
+				nextAvailableAt: data.next_claim_available_at || null,
+			});
 		} catch (e: any) { setError(` 网络错误: ${e?.message || String(e)}`); setDevices([]); }
 	};
 
 	const fetchMiningStatus = async () => {
-		if (isLocalhost) return;
 		try {
 			const res = await fetch(`/api/mining-status?t=${Date.now()}`, { headers: getTelegramHeaders(), cache: 'no-store' });
 			if (res.ok) {
@@ -247,7 +306,7 @@ function Dashboard() {
 	};
 
 	const fetchLeaderboard = async () => {
-		if (leaderboardLoading || isLocalhost) return;
+		if (leaderboardLoading) return;
 		setLeaderboardLoading(true);
 		try {
 			const res = await fetch(`/api/leaderboard?t=${Date.now()}`, { headers: getTelegramHeaders(), cache: 'no-store' });
@@ -255,17 +314,27 @@ function Dashboard() {
 				const data = await res.json();
 				setLeaderboard(data.leaderboard || []);
 				setMyRank(data.my_rank || null);
+				if (data.membership) setMembership(data.membership);
 			}
 		} catch (e) { console.error('排行榜加载失败:', e); }
 		finally { setLeaderboardLoading(false); }
 	};
 
 	const fetchTasks = async () => {
-		if (tasksLoading || isLocalhost) return;
+		if (tasksLoading) return;
 		setTasksLoading(true);
 		try {
 			const res = await fetch(`/api/tasks?t=${Date.now()}`, { headers: getTelegramHeaders(), cache: 'no-store' });
-			if (res.ok) { const data = await res.json(); setTasks(data.tasks || []); }
+			if (res.ok) {
+				const data = await res.json();
+				setTasks(data.tasks || []);
+				setTaskQuota({
+					limit: data.daily_task_limit || 0,
+					completed: data.daily_completed_tasks || 0,
+					remaining: data.daily_remaining_tasks || 0,
+				});
+				if (data.membership) setMembership(data.membership);
+			}
 		} catch (e) { console.error('任务加载失败:', e); }
 		finally { setTasksLoading(false); }
 	};
@@ -305,20 +374,10 @@ function Dashboard() {
 		}
 	};
 
-	const handleSimulateTask = (taskId: number) => {
-		setTaskProcessing(prev => new Set(prev).add(taskId));
-		setTimeout(() => {
-			setTasks(prev => prev.map(t => t.id === taskId ? { ...t, is_completed: true } : t));
-			setDevices(d => d.map(dev => ({ ...dev, hashrate: (dev.hashrate || 1.0) + 0.5 })));
-			alert(' 任务完成！获得 +0.5 算力');
-			setTaskProcessing(prev => { const n = new Set(prev); n.delete(taskId); return n; });
-		}, 1000);
-	};
-
 	useEffect(() => {
 		if (!isLoaded || user.id === 'guest') return;
-		if (activeTab === 'leaderboard' && !isLocalhost) fetchLeaderboard();
-		if (activeTab === 'tasks' && !isLocalhost) fetchTasks();
+		if (activeTab === 'leaderboard') fetchLeaderboard();
+		if (activeTab === 'tasks') fetchTasks();
 	}, [activeTab, isLoaded]);
 
 	const fetchEarnings = async () => {
@@ -335,21 +394,6 @@ function Dashboard() {
 
 	useEffect(() => {
 		if (user.id === 'guest' || isLoading) return;
-		if (isLocalhost) {
-			const timer = setInterval(() => {
-				setDevices(prev => prev.map(d => ({ ...d, earnings: d.earnings + (0.0005 * (d.hashrate || 1.0)) })));
-				setBalance(prev => {
-					const newBal = prev + 0.001;
-					if (prev > 0) {
-						setBalanceFlash(true);
-						setTimeout(() => setBalanceFlash(false), 1500);
-					}
-					setPrevBalance(newBal);
-					return newBal;
-				});
-			}, 10000);
-			return () => clearInterval(timer);
-		}
 		fetchMiningStatus();
 		fetchEarnings();
 		const mineTimer = setInterval(fetchMiningStatus, 30000);
@@ -360,12 +404,9 @@ function Dashboard() {
 
 	const handleClaim = async () => {
 		if (user.id === 'guest') { alert("请先在 Telegram 中打开"); return; }
-		if (!userAddress && !isLocalhost) { alert("请先连接 TON 钱包"); return; }
-		if (isLocalhost) {
-			const total = devices.reduce((s, d) => s + (Number(d.earnings) || 0), 0);
-			if (total <= 0) return;
-			setDevices(prev => prev.map(d => ({ ...d, earnings: 0 })));
-			alert("🛠️ [Debug] 模拟提现成功！");
+		if (!userAddress) { alert("请先连接 TON 钱包"); return; }
+		if (!claimWindow.availableNow) {
+			alert(`❌ 当前仍在冷却中，下次可 CLAIM 时间：${formatDateTime(claimWindow.nextAvailableAt)}`);
 			return;
 		}
 		try {
@@ -375,21 +416,29 @@ function Dashboard() {
 				body: JSON.stringify({ user_id: user.id, userAddress })
 			});
 			const data = await res.json();
-			if (data.success) { alert(`💰 ${data.message}`); refresh(); }
-			else alert(`❌ ${data.error}`);
+			if (data.success) {
+				setClaimWindow({
+					availableNow: false,
+					nextAvailableAt: new Date(Date.now() + ((data.next_claim_cadence_hours || membership.capabilities.claimCadenceHours) * 60 * 60 * 1000)).toISOString(),
+				});
+				alert(`💰 ${data.message}`);
+				refresh();
+			}
+			else {
+				if (data.next_claim_available_at) {
+					setClaimWindow({
+						availableNow: false,
+						nextAvailableAt: data.next_claim_available_at,
+					});
+				}
+				alert(`❌ ${data.error}`);
+			}
 		} catch (e: any) { alert(`❌ ${e?.message || String(e)}`); }
 	};
 
 	const handleActivate = async () => {
 		if (!name) return alert("请输入设备名称");
-		if (!userAddress && !isLocalhost) return alert("请先连接钱包");
-		if (isLocalhost) {
-			const newDevice = { id: Date.now(), device_name: name, earnings: 0.003, status: "online", tier: "Basic", hashrate: 1.0 };
-			setDevices(prev => [newDevice, ...prev]);
-			setName('');
-			alert(`🛠️ [Debug] 已添加 ${name}`);
-			return;
-		}
+		if (!userAddress) return alert("请先连接钱包");
 		try {
 			const res = await fetch('/api/add-device', {
 				method: 'POST',
@@ -407,22 +456,25 @@ function Dashboard() {
 	const handleUpgrade = async (deviceId: number) => {
 		if (user.id === 'guest') { alert('请在 Telegram 中打开'); return; }
 		if (isUpgrading) { alert('正在处理中...'); return; }
-		if (isLocalhost) {
-			setDevices(prev => prev.map(d => d.id === deviceId ? { ...d, tier: 'Pro', hashrate: 5.0 } : d));
-			alert('🛠️ [Debug] 模拟升级 PRO 成功');
-			return;
-		}
 		setUpgradingId(deviceId);
 		setIsUpgrading(true);
 		try {
 			const wallet = tonConnectUI?.wallet;
 			if (!wallet) { alert('请先连接钱包'); return; }
-			const result = await tonConnectUI.sendTransaction({
-				messages: [{ address: '0QB-xdrab9UjchXqnlWSGec_ZxiX_jwI50qCOAyucNtJEtdq', amount: '10000000' }],
-				validUntil: Date.now() + 600000
-			});
 			const tg = (window as any).Telegram?.WebApp;
 			const userId = tg?.initDataUnsafe?.user?.id ? String(tg.initDataUnsafe.user.id) : user.id;
+			const comment = buildDeviceUpgradeComment(userId, deviceId);
+			const payload = buildCommentCell(comment);
+			const result = await tonConnectUI.sendTransaction({
+				messages: [{
+					address: DEFAULT_TON_RECEIVER_WALLET,
+					amount: UPGRADE_PAYMENT_AMOUNT_NANO,
+					payload,
+				}],
+				validUntil: Date.now() + 600000
+			});
+
+			await new Promise(resolve => setTimeout(resolve, 12000));
 			const verifyRes = await fetch('/api/verify-payment', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json', ...getTelegramHeaders() },
@@ -437,11 +489,6 @@ function Dashboard() {
 			} else alert(`❌ ${verifyData.error || '验证失败'}`);
 		} catch (e: any) { alert(`❌ ${e?.message || String(e)}`); }
 		finally { setUpgradingId(null); setIsUpgrading(false); }
-	};
-
-	const handleSimulateApprenticeClaim = () => {
-		setDevices(prev => [{ id: Date.now(), device_name: '✨ Referral Reward', earnings: 0.05, status: 'online', tier: 'Bonus', hashrate: 0 }, ...prev]);
-		alert("💸 徒弟提现！获得 10% 返佣 (0.05 DEPIN)");
 	};
 
 	const walletConnected = !!userAddress;
@@ -526,7 +573,8 @@ function Dashboard() {
 	const MIN_WITHDRAW = 0.1;
 	const FEE = 0.02;
 
-	const canWithdraw = isWalletReady && walletConnected && totalDisplay >= MIN_WITHDRAW;
+	const canWithdraw = isWalletReady && walletConnected && totalDisplay >= (MIN_WITHDRAW + FEE);
+	const canClaimNow = totalDisplay > 0 && claimWindow.availableNow;
 
 	const getTrophyIcon = (rank: number) => {
 		if (rank === 1) return '🥇';
@@ -665,7 +713,7 @@ function Dashboard() {
 						{isBinding ? '⏳ 绑定中...' : '🚀 将此钱包绑定到本账号'}
 					</button>
 				)}
-				{!walletConnected && !isLocalhost && (
+				{!walletConnected && (
 					<div style={{
 						background: '#001a1a', borderRadius: '8px', padding: '10px 14px',
 						marginBottom: '8px', border: '1px solid #4a9eff', textAlign: 'center'
@@ -680,7 +728,14 @@ function Dashboard() {
 					<span>手续费: {FEE.toFixed(2)} DEPIN</span>
 					<span>最低提现: {MIN_WITHDRAW.toFixed(1)} DEPIN</span>
 				</div>
-				<button onClick={handleClaim} disabled={totalDisplay <= 0} style={{ width: '100%', background: totalDisplay > 0 ? 'linear-gradient(135deg, #0f5, #0c5)' : '#333', color: totalDisplay > 0 ? '#000' : '#666', border: 'none', padding: '14px', cursor: totalDisplay > 0 ? 'pointer' : 'not-allowed', fontWeight: 'bold', fontSize: '0.9rem', borderRadius: '8px' }}>💰 CLAIM</button>
+				{!claimWindow.availableNow && claimWindow.nextAvailableAt && (
+					<div style={{ background: '#10151a', borderRadius: '8px', padding: '10px 12px', marginBottom: '10px', border: '1px solid #4a9eff' }}>
+						<p style={{ margin: 0, color: '#4a9eff', fontSize: '0.68rem', lineHeight: '1.6', fontWeight: 'bold' }}>
+							CLAIM 冷却中：{formatDateTime(claimWindow.nextAvailableAt)} 后可再次领取
+						</p>
+					</div>
+				)}
+				<button onClick={handleClaim} disabled={!canClaimNow} style={{ width: '100%', background: canClaimNow ? 'linear-gradient(135deg, #0f5, #0c5)' : '#333', color: canClaimNow ? '#000' : '#666', border: 'none', padding: '14px', cursor: canClaimNow ? 'pointer' : 'not-allowed', fontWeight: 'bold', fontSize: '0.9rem', borderRadius: '8px' }}>💰 CLAIM</button>
 			</div>
 
 			{miningStatus.device_count > 0 && (() => {
@@ -737,19 +792,28 @@ function Dashboard() {
 				<button onClick={handleActivate} style={{ background: '#0f5', color: '#000', border: 'none', padding: '12px 16px', cursor: 'pointer', fontWeight: 'bold', fontSize: '0.85rem', borderRadius: '8px' }}>+ ACTIVATE</button>
 			</div>
 
-			{!isPro && !isLocalhost && (
+			{!isPro && (
 				<UpgradePro
 					tgId={user.id}
+					membership={membership}
 					tonConnectUI={tonConnectUI}
-					onUpgradeSuccess={() => { setIsPro(true); refresh(); }}
+					onUpgradeSuccess={() => {
+						setIsPro(true);
+						refresh();
+					}}
 				/>
 			)}
 
 			{isPro && (
 				<div style={{ background: 'linear-gradient(135deg, rgba(255,215,0,0.1), rgba(255,140,0,0.05))', borderRadius: '12px', padding: '16px', marginBottom: '16px', border: '1px solid #ffd700', textAlign: 'center', boxShadow: '0 0 30px rgba(255,215,0,0.3)' }}>
 					<span style={{ fontSize: '2rem' }}>👑</span>
-					<h3 style={{ margin: '8px 0 4px 0', color: '#ffd700', fontSize: '1.1rem', fontWeight: 'bold', textShadow: '0 0 20px rgba(255,215,0,0.5)' }}>PRO USER</h3>
-					<p style={{ margin: 0, color: '#ff8c00', fontSize: '0.8rem', fontWeight: 'bold' }}>所有设备算力已提升 50%</p>
+					<h3 style={{ margin: '8px 0 4px 0', color: '#ffd700', fontSize: '1.1rem', fontWeight: 'bold', textShadow: '0 0 20px rgba(255,215,0,0.5)' }}>{membership.displayName} MEMBER</h3>
+					<p style={{ margin: '0 0 8px 0', color: '#ff8c00', fontSize: '0.8rem', fontWeight: 'bold' }}>
+						任务上限 {membership.capabilities.dailyTaskLimit} / 天 · 奖励倍率 {membership.capabilities.rewardMultiplier}x
+					</p>
+					<p style={{ margin: 0, color: '#aa8844', fontSize: '0.7rem' }}>
+						提现节奏 {membership.capabilities.claimCadenceHours} 小时 · 邀请层级 {membership.capabilities.referralDepth} 级
+					</p>
 				</div>
 			)}
 
@@ -774,18 +838,12 @@ function Dashboard() {
 				<div style={{ marginBottom: '16px' }}>
 					<div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
 						<span style={{ color: '#666', fontSize: '0.7rem' }}>TOP 50 PLAYERS BY HASHPower</span>
-						{!isLocalhost && (
-							<button onClick={fetchLeaderboard} disabled={leaderboardLoading} style={{ background: 'transparent', color: leaderboardLoading ? '#333' : '#0f5', border: '1px solid #333', padding: '4px 10px', cursor: leaderboardLoading ? 'not-allowed' : 'pointer', fontSize: '0.65rem', borderRadius: '4px', fontFamily: 'monospace' }}>
-								{leaderboardLoading ? '⏳' : '↻ REFRESH'}
-							</button>
-						)}
+						<button onClick={fetchLeaderboard} disabled={leaderboardLoading} style={{ background: 'transparent', color: leaderboardLoading ? '#333' : '#0f5', border: '1px solid #333', padding: '4px 10px', cursor: leaderboardLoading ? 'not-allowed' : 'pointer', fontSize: '0.65rem', borderRadius: '4px', fontFamily: 'monospace' }}>
+							{leaderboardLoading ? '⏳' : '↻ REFRESH'}
+						</button>
 					</div>
 					<div style={{ background: '#111', borderRadius: '10px', padding: '12px', minHeight: '200px' }}>
-						{isLocalhost ? (
-							<div style={{ textAlign: 'center', padding: '40px 20px', color: '#444', fontSize: '0.8rem' }}>
-								<div style={{ fontSize: '2rem', marginBottom: '10px' }}>🏆</div><div>本地模式不支持排行榜</div>
-							</div>
-						) : leaderboardLoading ? (
+						{leaderboardLoading ? (
 							<div style={{ textAlign: 'center', padding: '40px 20px', color: '#444', fontSize: '0.8rem' }}>
 								<div style={{ fontSize: '1.5rem', marginBottom: '10px', animation: 'pulse 1s infinite' }}>⏳</div><div>正在加载排行榜...</div>
 							</div>
@@ -799,7 +857,14 @@ function Dashboard() {
 									<div key={entry.user_id} style={{ background: getRankBg(entry.rank), borderRadius: '8px', padding: '12px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '10px', border: `1px solid ${entry.rank <= 3 ? getRankColor(entry.rank) : '#222'}` }}>
 										<span style={{ fontSize: '1.2rem', flexShrink: 0, color: getRankColor(entry.rank), fontWeight: 'bold', width: '40px', textAlign: 'center' }}>{getTrophyIcon(entry.rank)}</span>
 										<div style={{ flex: 1, minWidth: 0 }}>
-											<div style={{ fontSize: '0.8rem', color: '#0f5', fontWeight: 'bold', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.display_name}</div>
+											<div style={{ fontSize: '0.8rem', color: '#0f5', fontWeight: 'bold', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+												{entry.display_name}
+												{entry.is_featured && (
+													<span style={{ marginLeft: '6px', color: '#ffd700', fontSize: '0.65rem' }}>
+														FEATURED
+													</span>
+												)}
+											</div>
 											<div style={{ fontSize: '0.65rem', color: '#666' }}>{entry.device_count} 台设备</div>
 										</div>
 										<div style={{ textAlign: 'right', flexShrink: 0 }}>
@@ -829,13 +894,17 @@ function Dashboard() {
 				<div style={{ marginBottom: '16px' }}>
 					<div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
 						<span style={{ color: '#666', fontSize: '0.7rem' }}>AIRDROP TASKS</span>
+						<span style={{ color: taskQuota.remaining > 0 ? '#0f5' : '#ff8c00', fontSize: '0.65rem', fontWeight: 'bold' }}>
+							今日剩余 {taskQuota.remaining}/{taskQuota.limit}
+						</span>
+					</div>
+					<div style={{ background: '#111', borderRadius: '10px', padding: '10px 12px', marginBottom: '8px', border: '1px solid #222' }}>
+						<div style={{ color: '#888', fontSize: '0.65rem', lineHeight: '1.6' }}>
+							当前等级 {membership.displayName} · 已完成 {taskQuota.completed} 个任务 · 今日还可完成 {taskQuota.remaining} 个
+						</div>
 					</div>
 					<div style={{ background: '#111', borderRadius: '10px', padding: '12px', minHeight: '200px' }}>
-						{isLocalhost ? (
-							<div style={{ textAlign: 'center', padding: '40px 20px', color: '#444', fontSize: '0.8rem' }}>
-								<div style={{ fontSize: '2rem', marginBottom: '10px' }}>🎯</div><div>本地模式不支持任务</div>
-							</div>
-						) : tasksLoading ? (
+						{tasksLoading ? (
 							<div style={{ textAlign: 'center', padding: '40px 20px', color: '#444', fontSize: '0.8rem' }}>
 								<div style={{ fontSize: '1.5rem', marginBottom: '10px', animation: 'pulse 1s infinite' }}>⏳</div><div>正在加载任务...</div>
 							</div>
@@ -845,26 +914,31 @@ function Dashboard() {
 							</div>
 						) : (
 							tasks.map((task: any) => (
-								<div key={task.id} style={{ background: task.is_completed ? '#0a0a0a' : '#1a1a1a', borderRadius: '8px', padding: '14px', marginBottom: '8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', opacity: task.is_completed ? 0.6 : 1 }}>
+								<div key={task.id} style={{ background: task.is_completed ? '#0a0a0a' : '#1a1a1a', borderRadius: '8px', padding: '14px', marginBottom: '8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', opacity: task.is_completed ? 0.6 : task.is_membership_locked ? 0.45 : 1, border: task.is_membership_locked ? '1px solid #664400' : '1px solid transparent' }}>
 									<div style={{ flex: 1, minWidth: 0 }}>
 										<div style={{ fontSize: '0.8rem', color: task.is_completed ? '#666' : '#0f5', fontWeight: 'bold' }}>{task.title}</div>
 										<div style={{ fontSize: '0.65rem', color: '#888', marginTop: '2px' }}>{task.description}</div>
 										<div style={{ fontSize: '0.65rem', color: '#ffd700', marginTop: '4px' }}>💎 +{task.reward_hashrate} Hashrate</div>
+										{task.is_membership_locked && (
+											<div style={{ fontSize: '0.6rem', color: '#ffb347', marginTop: '4px' }}>
+												今日额度已满，升级更高等级可解锁更多任务位
+											</div>
+										)}
 									</div>
 									{task.is_completed ? (
 										<div style={{ background: '#333', color: '#888', border: 'none', padding: '8px 16px', fontSize: '0.7rem', fontWeight: 'bold', borderRadius: '6px', cursor: 'default', fontFamily: 'monospace' }}>Done</div>
 									) : (
 										<button
 											onClick={() => verifyingTasks.has(task.id) ? handleTaskVerify(task) : handleTaskStart(task)}
-											disabled={taskProcessing.has(task.id)}
+											disabled={taskProcessing.has(task.id) || task.is_membership_locked}
 											style={{
-												background: taskProcessing.has(task.id) ? '#666' : (verifyingTasks.has(task.id) ? 'linear-gradient(135deg, #ff8c00, #ffd700)' : 'linear-gradient(135deg, #0f5, #0c5)'),
-												color: '#000', border: 'none', padding: '8px 16px',
-												cursor: taskProcessing.has(task.id) ? 'not-allowed' : 'pointer',
+												background: taskProcessing.has(task.id) || task.is_membership_locked ? '#666' : (verifyingTasks.has(task.id) ? 'linear-gradient(135deg, #ff8c00, #ffd700)' : 'linear-gradient(135deg, #0f5, #0c5)'),
+												color: task.is_membership_locked ? '#bbb' : '#000', border: 'none', padding: '8px 16px',
+												cursor: taskProcessing.has(task.id) || task.is_membership_locked ? 'not-allowed' : 'pointer',
 												fontSize: '0.7rem', fontWeight: 'bold', borderRadius: '6px', fontFamily: 'monospace'
 											}}
 										>
-											{taskProcessing.has(task.id) ? '⏳' : (verifyingTasks.has(task.id) ? 'Verify' : 'Go')}
+											{task.is_membership_locked ? 'LOCK' : (taskProcessing.has(task.id) ? '⏳' : (verifyingTasks.has(task.id) ? 'Verify' : 'Go'))}
 										</button>
 									)}
 								</div>
@@ -882,9 +956,6 @@ function Dashboard() {
 								<span></span>
 								<span style={{ fontSize: '0.85rem', color: '#0f5', fontWeight: 'bold' }}>MY TEAM</span>
 							</div>
-							{isLocalhost && (
-								<button onClick={handleSimulateApprenticeClaim} style={{ background: 'transparent', color: '#ffd700', border: '1px solid #ffd700', padding: '4px 8px', cursor: 'pointer', fontSize: '0.65rem', fontWeight: 'bold', borderRadius: '4px' }}>+ SIMULATE</button>
-							)}
 						</div>
 						<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
 							<div style={{ background: '#0a0a0a', borderRadius: '8px', padding: '12px', textAlign: 'center' }}>
@@ -935,7 +1006,7 @@ function Dashboard() {
 			/>
 
 			<div style={{ textAlign: 'center', marginTop: '30px', color: '#333', fontSize: '0.65rem' }}>
-				{isLocalhost ? '️ LOCAL DEBUG MODE' : '🚀 PRODUCTION MODE'}
+				DE PIN HUB
 			</div>
 		</div>
 	);
@@ -945,46 +1016,46 @@ export default function Home() {
 	const [mounted, setMounted] = useState(false);
 
 	useEffect(() => {
-		if (typeof window === 'undefined') { setMounted(true); return; }
-		try {
+		if (typeof window === 'undefined') return;
+
+		const checkIsolation = () => {
 			const tg = (window as any).Telegram?.WebApp;
-			const initData = tg?.initData;
-			if (initData) {
-				const params = new URLSearchParams(initData);
-				const userStr = params.get('user');
-				if (userStr) {
-					const tgUser = JSON.parse(userStr);
-					const currentUserId = String(tgUser.id);
-					const lastTgUserId = localStorage.getItem('last_tg_user_id');
-					if (lastTgUserId && lastTgUserId !== currentUserId) {
-						console.warn(`[Isolation] User switched: was ${lastTgUserId}, now ${currentUserId}. Wiping TonConnect storage...`);
-						const toDelete: string[] = [];
-						for (let i = 0; i < localStorage.length; i++) {
-							const key = localStorage.key(i);
-							if (key?.includes('ton-connect') || key?.includes('tonconnect') || key?.includes('TON_CONNECT')) {
-								toDelete.push(key);
-							}
+			const userId = tg?.initDataUnsafe?.user?.id;
+
+			if (userId) {
+				const currentUserId = String(userId);
+				const lastTgUserId = localStorage.getItem('last_tg_user_id');
+
+				if (lastTgUserId && lastTgUserId !== currentUserId) {
+					console.warn(`[Isolation] Account Switch Detected! ${lastTgUserId} -> ${currentUserId}`);
+					Object.keys(localStorage).forEach(key => {
+						if (key.toLowerCase().includes('ton')) {
+							localStorage.removeItem(key);
 						}
-						toDelete.forEach(k => {
-							try { localStorage.removeItem(k); console.log(`[Isolation] Deleted: ${k}`); } catch {}
-						});
-					}
-					localStorage.setItem('last_tg_user_id', currentUserId);
+					});
+					clearAllBusinessCache();
 				}
+				localStorage.setItem('last_tg_user_id', currentUserId);
+				setMounted(true);
+				return true;
 			}
-		} catch (e) { console.warn('[Isolation] Early init error:', e); }
-		setMounted(true);
+			return false;
+		};
+
+		if (!checkIsolation()) {
+			const timer = setInterval(() => {
+				if (checkIsolation()) clearInterval(timer);
+			}, 100);
+			setTimeout(() => { clearInterval(timer); setMounted(true); }, 3000);
+		}
 	}, []);
 
 	if (!mounted) return (
 		<div style={{ background: '#0a0a0a', color: '#0f5', height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'monospace' }}>
-			<div style={{ textAlign: 'center' }}>
-				<div style={{ fontSize: '2rem', marginBottom: '10px' }}>⚠️</div>
-				<div style={{ fontSize: '0.8rem', animation: 'pulse 1s infinite' }}>正在穿透隧道加载...</div>
-				<style>{`@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }`}</style>
-			</div>
+			<div style={{ fontSize: '1.2rem', animation: 'pulse 1s infinite' }}>🛡️ 正在进行安全环境隔离...</div>
 		</div>
 	);
+
 	return (
 		<TonConnectUIProvider manifestUrl="https://depin-hub.pages.dev/tonconnect-manifest.json">
 			<Dashboard />

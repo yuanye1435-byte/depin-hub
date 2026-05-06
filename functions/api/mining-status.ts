@@ -1,38 +1,29 @@
-import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
+import { jsonResponse, unknownErrorToResponse } from './utils/http';
+import { requireTelegramUser } from './utils/telegram';
 
 export async function onRequestGet(context: any) {
-  const { request, env } = context;
-
-  const initData = getInitDataFromRequest(request);
-  const debugKey = getDebugKeyFromRequest(request);
-
-  if (!initData && !debugKey && !env.DEBUG_BYPASS) {
-    return new Response(JSON.stringify({ error: "Missing X-Telegram-Init-Data header" }), { status: 401 });
-  }
-
-  const { user_id } = await verifyTelegramAuth(
-    initData || '',
-    env.BOT_TOKEN,
-    env.DEBUG_BYPASS === 'true',
-    debugKey || undefined
-  );
+  const { env } = context;
 
   try {
+    const { user_id } = await requireTelegramUser(context);
+
     const { results: devices } = await env.DB.prepare(
-      "SELECT id, device_name, mining_power, status FROM devices WHERE user_id = ? AND status = 'active'"
+      `SELECT id, device_name,
+              COALESCE(hashrate, mining_power, 0) as mining_power,
+              status
+       FROM devices
+       WHERE user_id = ? AND status IN ('active', 'online')`
     ).bind(user_id).all();
 
     const totalMiningPower = (devices || []).reduce((sum: number, d: any) => sum + (Number(d.mining_power) || 0), 0);
     const deviceCount = (devices || []).length;
 
-    return new Response(JSON.stringify({
+    return jsonResponse({
       total_mining_power: totalMiningPower,
       device_count: deviceCount,
       devices: devices || []
-    }), {
-      headers: { "Content-Type": "application/json" }
     });
-  } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err: unknown) {
+    return unknownErrorToResponse(err);
   }
 }

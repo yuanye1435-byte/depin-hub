@@ -1,55 +1,62 @@
-import { verifyTelegramAuth, getInitDataFromRequest, getDebugKeyFromRequest } from './utils/auth';
+import { noStoreJsonResponse, unknownErrorToResponse } from './utils/http';
+import { getClaimAvailability, getMembershipStatusFromUser } from './utils/membership';
+import { requireTelegramUser } from './utils/telegram';
+import { getLatestBoundWallet, findUserByExternalId } from './utils/user';
 
 export async function onRequest(context: any) {
-  const { request, env } = context;
+  const { env } = context;
 
   try {
-    const initData = getInitDataFromRequest(request);
-    const debugKey = getDebugKeyFromRequest(request);
-
-    if (!initData && !debugKey && !env.DEBUG_BYPASS) {
-      return new Response(JSON.stringify({ error: "Missing X-Telegram-Init-Data header" }), { status: 401 });
-    }
-
-    const { user_id } = await verifyTelegramAuth(
-      initData || '',
-      env.BOT_TOKEN,
-      env.DEBUG_BYPASS === 'true',
-      debugKey || undefined
-    );
-
-    const userInfo = await env.DB.prepare("SELECT balance, is_pro, ton_wallet_address FROM users WHERE id = ?").bind(user_id).first();
+    const { user_id } = await requireTelegramUser(context);
+    const userInfo = await findUserByExternalId(env.DB, user_id, 'balance, is_pro');
+    const boundWallet = await getLatestBoundWallet(env.DB, user_id);
+    const membership = getMembershipStatusFromUser(userInfo);
+    const claimAvailability = await getClaimAvailability(env.DB, user_id, membership);
     
     const commissionResult = await env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM commission_logs WHERE to_user_id = ?").bind(user_id).first();
+
+    const referralResult = await env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total_referral FROM earnings_log WHERE user_id = ? AND type = 'referral_reward'").bind(user_id).first();
 
     const { results } = await env.DB.prepare("SELECT * FROM devices WHERE user_id = ? ORDER BY id DESC").bind(user_id).all();
 
     const teamResult = await env.DB.prepare(`
-      SELECT COUNT(*) as invitee_count, COALESCE(SUM(d.earnings), 0) as total_contributed
+      SELECT COUNT(*) as invitee_count
       FROM referrals r
-      LEFT JOIN devices d ON r.invitee_id = d.user_id
       WHERE r.inviter_id = ?
     `).bind(user_id).all();
 
-    const proReferralsResult = await env.DB.prepare("SELECT COUNT(*) as count FROM users WHERE referred_by = ? AND is_pro = 1").bind(user_id).first();
+    const proReferralsResult = await env.DB.prepare(`
+      SELECT COUNT(*) as count
+      FROM referrals r
+      JOIN users u ON u.id = (
+        SELECT id FROM users WHERE tg_id = r.invitee_id
+        UNION ALL
+        SELECT id FROM users WHERE CAST(id AS TEXT) = r.invitee_id AND tg_id != r.invitee_id
+        LIMIT 1
+      )
+      WHERE r.inviter_id = ? AND COALESCE(u.is_pro, 0) = 1
+    `).bind(user_id).first();
 
-    const teamStats = teamResult.results[0] || { invitee_count: 0, total_contributed: 0 };
+    const teamStats = {
+      invitee_count: (teamResult.results[0] as any)?.invitee_count || 0,
+      total_contributed: referralResult?.total_referral || 0
+    };
 
-    return new Response(JSON.stringify({
+    return noStoreJsonResponse({
       devices: results,
       team: teamStats,
       balance: userInfo?.balance || 0,
-      is_pro: !!userInfo?.is_pro,
-      ton_wallet_address: userInfo?.ton_wallet_address || '',
+      is_pro: userInfo?.is_pro === 1 || userInfo?.is_pro === '1' || userInfo?.is_pro === true,
+      membership,
+      claim_available_now: claimAvailability.claimAvailableNow,
+      last_claim_at: claimAvailability.lastClaimAt,
+      next_claim_available_at: claimAvailability.nextClaimAvailableAt,
+      ton_wallet_address: boundWallet,
       pro_referrals: proReferralsResult?.count || 0,
-      total_commissions: commissionResult?.total || 0
-    }), {
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store, no-cache, must-revalidate"
-      }
+      total_commissions: commissionResult?.total || 0,
+      total_referral: referralResult?.total_referral || 0
     });
   } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message }), { status: 401 });
+    return unknownErrorToResponse(err);
   }
 }

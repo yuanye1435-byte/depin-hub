@@ -1,193 +1,135 @@
-import { Cell } from '@ton/core';
+import { HttpError, jsonResponse, unknownErrorToResponse } from './utils/http';
+import { getMembershipStatusFromUser } from './utils/membership';
+import { issueCommissionRewards } from './utils/rewards';
+import { requireTelegramUser } from './utils/telegram';
+import { getTonReceiverWallet } from './utils/ton-network';
+import { verifyTonTransactionOnChain } from './utils/ton-transactions';
+import { buildUserMatchClause, findUserByExternalId, getDirectInviter, getUserMatchBindings } from './utils/user';
+import {
+  buildMembershipUpgradeComment,
+  UPGRADE_PAYMENT_AMOUNT_NANO,
+} from '../../shared/ton-payments';
 
-export async function onRequestPost(context: any) {
+export async function onRequestPost(context: {
+  request: Request;
+  env: {
+    RECEIVER_WALLET?: string;
+    TON_NETWORK?: string;
+    TONCENTER_API_KEY?: string;
+    TON_API_KEY?: string;
+    MAINNET_TON_API_KEY?: string;
+    TESTNET_TON_API_KEY?: string;
+    BOT_TOKEN: string;
+    DB: D1_BINDING;
+  };
+}) {
   const { request, env } = context;
 
   try {
-    const body: any = await request.json();
+    const { verifiedUser } = await requireTelegramUser(context);
+
+    const body = await request.json() as { tg_id: string; transaction_boc: string; amount: string };
     const { tg_id, transaction_boc, amount } = body;
 
     if (!tg_id || !transaction_boc || !amount) {
-      return new Response(JSON.stringify({ error: "缺少必要参数" }), { status: 400 });
+      throw new HttpError(400, '缺少必要参数');
     }
 
-    const expectedAmount = '10000000';
+    if (tg_id !== verifiedUser.user_id) {
+      throw new HttpError(403, '用户不匹配');
+    }
+
+    const expectedAmount = UPGRADE_PAYMENT_AMOUNT_NANO;
     if (String(amount) !== expectedAmount) {
-      return new Response(JSON.stringify({ error: "支付金额不匹配" }), { status: 400 });
+      throw new HttpError(400, '支付金额不匹配');
     }
 
-    const expectedComment = `DEPIN_PRO_${tg_id}`;
-    const txHash = await decodeTransactionHash(transaction_boc);
+    const expectedComment = buildMembershipUpgradeComment(tg_id);
+    const verifiedPayment = await verifyTonTransactionOnChain(env, {
+      transactionBoc: transaction_boc,
+      expectedAmount,
+      expectedComment,
+      receiverWallet: getTonReceiverWallet(env),
+      attempts: 2,
+      pollDelayMs: 1500,
+      timeoutSec: 3600,
+      limit: 20,
+    }).catch((e) => {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.includes('未找到') || msg.includes('无效的交易凭证')) {
+        return null;
+      }
+      throw e;
+    });
 
-    const isPaid = await verifyTransactionOnChain(txHash, env.RECEIVER_WALLET, expectedAmount, expectedComment, env.TON_API_KEY);
-
-    if (!isPaid) {
-      return new Response(JSON.stringify({ error: "未在链上找到匹配的支付交易" }), { status: 400 });
+    if (!verifiedPayment) {
+      throw new HttpError(400, '未在链上找到匹配的支付交易');
     }
 
-    const alreadyUsed = await env.DB.prepare(`
-      SELECT 1 FROM transactions WHERE tx_hash = ?
-    `).bind(txHash).first();
+    const alreadyUsed = await env.DB.prepare('SELECT 1 FROM transactions WHERE tx_hash = ?').bind(verifiedPayment.txHash).first();
 
     if (alreadyUsed) {
-      return new Response(JSON.stringify({ error: "该交易已被使用，请勿重复提交" }), { status: 400 });
+      throw new HttpError(400, '该交易已被使用，请勿重复提交');
     }
 
-    const userInfo = await env.DB.prepare(`
-      SELECT is_pro FROM users WHERE id = ?
-    `).bind(tg_id).first();
-
-    if (userInfo?.is_pro) {
-      return new Response(JSON.stringify({ error: "您已经是 PRO 用户" }), { status: 400 });
+    const userInfo = await findUserByExternalId(env.DB, tg_id, 'is_pro');
+    if (userInfo?.is_pro === 1 || userInfo?.is_pro === '1' || userInfo?.is_pro === true) {
+      throw new HttpError(400, '您已经是 PRO 用户');
     }
 
-    const results = await env.DB.batch([
-      env.DB.prepare("UPDATE users SET is_pro = 1 WHERE id = ?").bind(tg_id),
-      env.DB.prepare("SELECT referred_by FROM users WHERE id = ?").bind(tg_id),
-    ]);
+    await env.DB.exec('BEGIN');
+    try {
+      await env.DB.prepare(
+        "INSERT INTO transactions (tx_hash, user_id, amount, type, status, created_at) VALUES (?, ?, ?, 'upgrade', 'confirmed', datetime('now'))"
+      ).bind(verifiedPayment.txHash, tg_id, amount).run();
 
-    const referredBy = results[1]?.results?.[0]?.referred_by || null;
+      const userUpdate = await env.DB.prepare(
+        `UPDATE users SET is_pro = 1 WHERE ${buildUserMatchClause()} AND COALESCE(is_pro, 0) = 0`
+      ).bind(...getUserMatchBindings(tg_id)).run();
 
-    if (referredBy && referredBy !== tg_id) {
-      await env.DB.batch([
-        env.DB.prepare("UPDATE users SET balance = balance + 0.002 WHERE id = ?").bind(referredBy),
-        env.DB.prepare("INSERT INTO commission_logs (from_user_id, to_user_id, amount, level, created_at) VALUES (?, ?, 0.002, 1, datetime('now'))").bind(tg_id, referredBy),
-      ]);
+      if (Number((userUpdate as any)?.meta?.changes || 0) === 0) {
+        throw new Error('升级状态写入失败');
+      }
 
-      const refB = await env.DB.prepare("SELECT referred_by FROM users WHERE id = ?").bind(referredBy).first();
-      const referredByB = refB?.referred_by || null;
+      const referredBy = await getDirectInviter(env.DB, tg_id);
 
-      if (referredByB && referredByB !== tg_id && referredByB !== referredBy) {
-        await env.DB.batch([
-          env.DB.prepare("UPDATE users SET balance = balance + 0.0005 WHERE id = ?").bind(referredByB),
-          env.DB.prepare("INSERT INTO commission_logs (from_user_id, to_user_id, amount, level, created_at) VALUES (?, ?, 0.0005, 2, datetime('now'))").bind(tg_id, referredByB),
+      if (referredBy && referredBy !== tg_id) {
+        const referredByB = await getDirectInviter(env.DB, String(referredBy));
+        const secondLevelInviterInfo = referredByB
+          ? await findUserByExternalId(env.DB, String(referredByB), 'is_pro')
+          : null;
+        const secondLevelMembership = getMembershipStatusFromUser(secondLevelInviterInfo);
+
+        await issueCommissionRewards(env.DB, tg_id, [
+          { toUserId: String(referredBy), amount: 0.002, level: 1 },
+          {
+            toUserId: secondLevelMembership.capabilities.referralDepth > 1 ? String(referredByB || '') : '',
+            amount: 0.0005,
+            level: 2,
+          },
         ]);
       }
+
+      await env.DB.exec('COMMIT');
+    } catch (dbError) {
+      await env.DB.exec('ROLLBACK');
+      throw dbError;
     }
 
-    await env.DB.prepare(`
-      INSERT INTO transactions (tx_hash, user_id, amount, type, status, created_at)
-      VALUES (?, ?, ?, 'upgrade', 'confirmed', datetime('now'))
-    `).bind(txHash, tg_id, amount).run();
-
-    return new Response(JSON.stringify({
+    return jsonResponse({
       success: true,
-      message: "升级成功！PRO 权益已永久保存至数据库，分红已发放到师傅账上。"
-    }), {
-      headers: { "Content-Type": "application/json" }
+      message: '升级成功！PRO 权益已永久保存至数据库，分红已发放到师傅账上。'
     });
 
-  } catch (err: any) {
-    console.error('升级失败:', err);
-    return new Response(JSON.stringify({ error: err.message }), { status: err.message.includes('auth') ? 401 : 500 });
+  } catch (err: unknown) {
+    return unknownErrorToResponse(err);
   }
 }
 
-async function decodeTransactionHash(boc: string): Promise<string> {
-  try {
-    const cell = Cell.fromBase64(boc);
-    const hash = cell.hash();
-    return hash.toString('hex');
-  } catch (e: any) {
-    console.error('解析 BOC 失败:', e);
-    return boc.substring(0, 64);
-  }
-}
-
-function decodeCommentFromBoc(base64Data: string): string | null {
-  try {
-    const cell = Cell.fromBase64(base64Data);
-    const slice = cell.beginParse();
-    
-    const opcode = slice.loadUint(32);
-    
-    if (opcode === 0) {
-      return slice.loadStringTail();
-    }
-    
-    return null;
-  } catch (e: any) {
-    console.error('BOC 解码失败:', e.message);
-    return null;
-  }
-}
-
-async function verifyTransactionOnChain(
-  txHash: string,
-  receiverWallet: string,
-  expectedAmount: string,
-  expectedComment: string,
-  apiKey: string
-): Promise<boolean> {
-  const baseUrl = 'https://toncenter.com/api/v2/getTransactions';
-
-  try {
-    const response = await fetch(`${baseUrl}?address=${receiverWallet}&limit=20`, {
-      headers: {
-        'X-Toncenter-Apikey': apiKey || '',
-        'Content-Type': 'application/json'
-      }
-    });
-
-    if (!response.ok) {
-      console.error(`TON API 返回: ${response.status}`);
-      return false;
-    }
-
-    const data = await response.json();
-    const transactions = data?.result || [];
-    
-    console.log(`找到 ${transactions.length} 条交易记录，开始解析...`);
-
-    for (const tx of transactions) {
-      const inMsg = tx?.in_msg;
-      if (!inMsg) continue;
-
-      const txAmount = String(inMsg?.value || '0');
-      if (txAmount !== expectedAmount) continue;
-
-      const now = Math.floor(Date.now() / 1000);
-      const txTime = tx?.utime || tx?.now || 0;
-      const timeDiff = Math.abs(now - txTime);
-
-      if (timeDiff > 3600) continue;
-
-      const msgData = inMsg?.msg_data;
-      
-      if (msgData && typeof msgData === 'string') {
-        const decodedComment = decodeCommentFromBoc(msgData);
-        
-        if (decodedComment) {
-          console.log(`成功解码备注: ${decodedComment}`);
-          if (decodedComment === expectedComment) {
-            return true;
-          }
-        } else {
-          console.error(`[DEBUG] 无法从 msg_data 解码备注，原始数据: ${msgData}`);
-        }
-      } else {
-        const msgBody = inMsg?.message || inMsg?.body || '';
-        if (msgBody) {
-          console.log(`找到明文备注: ${msgBody}`);
-          if (msgBody === expectedComment) {
-            return true;
-          }
-        } else {
-          console.error(`[DEBUG] msg_data 为空或格式未知，交易数据: ${JSON.stringify(inMsg)}`);
-        }
-      }
-
-      const txHashInChain = tx?.hash || '';
-      if (txHashInChain.includes(txHash.substring(0, 16))) {
-        return true;
-      }
-    }
-
-    console.log(`未找到匹配的交易，检查了 ${transactions.length} 条记录`);
-    return false;
-
-  } catch (e: any) {
-    console.error('验证链上交易失败:', e);
-    return false;
-  }
+interface D1_RESULT { results?: Array<Record<string, unknown>> }
+interface D1_STMT { bind(...v: unknown[]): D1_STMT; run(): Promise<unknown>; first(): Promise<Record<string, any> | null> }
+interface D1_BINDING {
+  exec(query: string): Promise<unknown>;
+  prepare(q: string): D1_STMT;
+  batch(stmts: D1_STMT[]): Promise<D1_RESULT[]>;
 }
